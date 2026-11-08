@@ -46,6 +46,29 @@ func TestDefaultPermissionsContainExamples(t *testing.T) {
 	}
 }
 
+func TestPurchasingRolesCanSelectPurchaseReferencesAndReviewPayments(t *testing.T) {
+	roles := map[string]map[string]bool{}
+	for _, role := range DefaultRoles() {
+		permissions := map[string]bool{}
+		for _, permission := range role.Permissions {
+			permissions[permission] = true
+		}
+		roles[role.Name] = permissions
+	}
+	for _, roleName := range []string{"Purchasing Manager", "Purchasing Employee"} {
+		for _, permission := range []string{"Suppliers.View", "Products.View", "Warehouses.View"} {
+			if !roles[roleName][permission] {
+				t.Errorf("%s is missing %s", roleName, permission)
+			}
+		}
+	}
+	for _, permission := range []string{"Purchase.View", "Suppliers.View", "Products.View", "Warehouses.View"} {
+		if !roles["Cashier"][permission] {
+			t.Errorf("Cashier is missing %s for supplier payment allocation", permission)
+		}
+	}
+}
+
 func TestCreateRejectsUnknownPermission(t *testing.T) {
 	service := New(&fakeRoleRepository{})
 

@@ -75,6 +75,7 @@ func (h *Handler) CreateJournalEntry(c *gin.Context) {
 		response.Error(c, http.StatusBadRequest, "validation failed", validator.Friendly(err)...)
 		return
 	}
+	req.IdempotencyKey = c.GetHeader("Idempotency-Key")
 	entry, err := h.service.CreateJournalEntry(c.Request.Context(), req, auditContext(c))
 	if err != nil {
 		respondError(c, err)
@@ -97,6 +98,7 @@ func (h *Handler) CreatePayment(c *gin.Context) {
 		response.Error(c, http.StatusBadRequest, "validation failed", validator.Friendly(err)...)
 		return
 	}
+	req.IdempotencyKey = c.GetHeader("Idempotency-Key")
 	payment, err := h.service.CreatePayment(c.Request.Context(), req, auditContext(c))
 	if err != nil {
 		respondError(c, err)
@@ -110,12 +112,30 @@ func (h *Handler) AllocatePayment(c *gin.Context) {
 		response.Error(c, http.StatusBadRequest, "validation failed", validator.Friendly(err)...)
 		return
 	}
+	req.IdempotencyKey = c.GetHeader("Idempotency-Key")
 	allocation, err := h.service.AllocatePayment(c.Request.Context(), req, auditContext(c))
 	if err != nil {
 		respondError(c, err)
 		return
 	}
 	response.Created(c, "payment allocated", allocation)
+}
+func (h *Handler) ListPaymentAllocationsForDocument(c *gin.Context) {
+	documentID, err := primitive.ObjectIDFromHex(c.Param("documentId"))
+	if err != nil {
+		response.Error(c, http.StatusBadRequest, "invalid document id")
+		return
+	}
+	history, err := h.service.ListPaymentAllocationsForDocument(
+		c.Request.Context(),
+		c.Param("documentType"),
+		documentID,
+	)
+	if err != nil {
+		respondError(c, err)
+		return
+	}
+	response.OK(c, "payment allocation history retrieved", history)
 }
 func (h *Handler) CreateFiscalPeriod(c *gin.Context) {
 	var req dto.FiscalPeriodRequest

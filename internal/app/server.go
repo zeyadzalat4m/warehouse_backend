@@ -10,6 +10,10 @@ import (
 	accountsrepo "github.com/manufacturing-erp/backend/internal/accounts/repository"
 	accountsroutes "github.com/manufacturing-erp/backend/internal/accounts/routes"
 	accountssvc "github.com/manufacturing-erp/backend/internal/accounts/service"
+	approvalsHandler "github.com/manufacturing-erp/backend/internal/approvals/handler"
+	approvalsRepo "github.com/manufacturing-erp/backend/internal/approvals/repository"
+	approvalsRoutes "github.com/manufacturing-erp/backend/internal/approvals/routes"
+	approvalsSvc "github.com/manufacturing-erp/backend/internal/approvals/service"
 	auditrepo "github.com/manufacturing-erp/backend/internal/audit/repository"
 	auditsvc "github.com/manufacturing-erp/backend/internal/audit/service"
 	authhandler "github.com/manufacturing-erp/backend/internal/auth/handler"
@@ -96,7 +100,8 @@ func NewServer(ctx context.Context, cfg configs.Config, logger *slog.Logger) (*h
 	salesRepo := salesrepo.NewMongoRepository(db)
 	purchaseRepo := purchasesrepo.NewMongoRepository(db)
 	accountsRepo := accountsrepo.NewMongoRepository(db)
-	if err := ensureIndexes(ctx, userRepo, roleRepo, authRepo, auditRepo, customerRepo, supplierRepo, productRepo, inventoryRepo, warehouseRepo, salesRepo, purchaseRepo, accountsRepo); err != nil {
+	approvalRepo := approvalsRepo.NewMongoRepository(db)
+	if err := ensureIndexes(ctx, userRepo, roleRepo, authRepo, auditRepo, customerRepo, supplierRepo, productRepo, inventoryRepo, warehouseRepo, salesRepo, purchaseRepo, accountsRepo, approvalRepo); err != nil {
 		cleanup()
 		return nil, func() {}, err
 	}
@@ -114,14 +119,15 @@ func NewServer(ctx context.Context, cfg configs.Config, logger *slog.Logger) (*h
 	customerService := customerssvc.New(customerRepo, auditService)
 	supplierService := supplierssvc.New(supplierRepo, auditService)
 	productService := productsvc.New(productRepo, auditService)
-	inventoryService := inventorysvc.New(inventoryRepo, auditService, client, accountsRepo)
+	inventoryService := inventorysvc.New(inventoryRepo, auditService, client, accountsRepo, productRepo, warehouseRepo)
 	warehouseService := warehousessvc.New(warehouseRepo, auditService)
 	salesService := salessvc.New(salesRepo, inventoryRepo, auditService, accountsRepo, productRepo, customerRepo, warehouseRepo, client)
 	purchaseService := purchasessvc.New(purchaseRepo, inventoryRepo, auditService, accountsRepo, productRepo, supplierRepo, warehouseRepo, client)
-	accountsService := accountssvc.New(accountsRepo, auditService)
-	dashboardService := dashboardsvc.New(salesRepo, purchaseRepo, inventoryRepo)
+	accountsService := accountssvc.New(accountsRepo, auditService, client, salesRepo, purchaseRepo, customerRepo, supplierRepo)
+	approvalService := approvalsSvc.New(approvalRepo, client)
+	dashboardService := dashboardsvc.New(salesRepo, purchaseRepo, inventoryRepo, accountsRepo, customerRepo, productRepo)
 	reportsService := reportssvc.New(salesRepo, purchaseRepo, inventoryRepo)
-	notificationsService := notificationssvc.New(salesRepo, purchaseRepo, inventoryRepo)
+	notificationsService := notificationssvc.New(salesRepo, purchaseRepo, inventoryRepo, accountsRepo)
 
 	router := gin.New()
 	router.Use(gin.Recovery())
@@ -137,9 +143,9 @@ func NewServer(ctx context.Context, cfg configs.Config, logger *slog.Logger) (*h
 	router.GET("/swagger/*any", ginSwagger.WrapHandler(swaggerFiles.Handler))
 
 	v1 := router.Group("/api/v1")
-	authroutes.Register(v1, authhandler.New(authService), tokenManager)
+	authroutes.Register(v1, authhandler.New(authService), tokenManager, userRepo)
 	protected := v1.Group("")
-	protected.Use(authmiddleware.Authenticate(tokenManager))
+	protected.Use(authmiddleware.Authenticate(tokenManager, userRepo))
 	usersroutes.Register(protected, usershandler.New(userService))
 	rolesroutes.Register(protected, roleshandler.New(roleService))
 	customersroutes.Register(protected, customershandler.New(customerService))
@@ -150,6 +156,7 @@ func NewServer(ctx context.Context, cfg configs.Config, logger *slog.Logger) (*h
 	salesroutes.Register(protected, saleshandler.New(salesService))
 	purchasesroutes.Register(protected, purchaseshandler.New(purchaseService))
 	accountsroutes.Register(protected, accountshandler.New(accountsService))
+	approvalsRoutes.Register(protected, approvalsHandler.New(approvalService, salesService))
 	dashboardroutes.Register(protected, dashboardhandler.New(dashboardService))
 	reportsroutes.Register(protected, reportshandler.New(reportsService))
 	notificationsroutes.Register(protected, notificationshandler.New(notificationsService))

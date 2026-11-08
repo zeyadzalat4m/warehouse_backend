@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"math"
 	"strings"
 
 	auditsvc "github.com/manufacturing-erp/backend/internal/audit/service"
@@ -35,6 +36,11 @@ func (s *Service) Create(ctx context.Context, req dto.CreateProductRequest, audi
 	status := req.Status
 	if status == "" {
 		status = productvalidator.StatusActive
+	}
+	if strings.TrimSpace(req.Code) == "" || strings.TrimSpace(req.Name) == "" ||
+		!validNonNegative(req.CostPrice) || !validNonNegative(req.SellingPrice) ||
+		req.ReorderLevel < 0 || !validStatus(status) {
+		return nil, apperrors.ErrInvalidRequest
 	}
 	product := &model.Product{
 		Code:             strings.ToUpper(strings.TrimSpace(req.Code)),
@@ -73,6 +79,13 @@ func (s *Service) List(ctx context.Context, qp query.Params) ([]model.Product, i
 }
 
 func (s *Service) Update(ctx context.Context, id primitive.ObjectID, req dto.UpdateProductRequest, auditCtx AuditContext) error {
+	if (req.CostPrice != nil && !validNonNegative(*req.CostPrice)) ||
+		(req.SellingPrice != nil && !validNonNegative(*req.SellingPrice)) ||
+		(req.ReorderLevel != nil && *req.ReorderLevel < 0) ||
+		(req.Status != "" && !validStatus(req.Status)) ||
+		(req.Name != "" && strings.TrimSpace(req.Name) == "") {
+		return apperrors.ErrInvalidRequest
+	}
 	oldProduct, err := s.FindByID(ctx, id)
 	if err != nil {
 		return err
@@ -136,4 +149,12 @@ func (s *Service) record(ctx context.Context, auditCtx AuditContext, action, ent
 	}
 	actorID := auditCtx.ActorID
 	s.audit.Record(ctx, &actorID, action, "Product", entityID, auditCtx.IP, auditCtx.UserAgent, oldValue, newValue)
+}
+
+func validNonNegative(value float64) bool {
+	return value >= 0 && !math.IsNaN(value) && !math.IsInf(value, 0)
+}
+
+func validStatus(status string) bool {
+	return status == productvalidator.StatusActive || status == productvalidator.StatusInactive
 }

@@ -25,6 +25,8 @@ const (
 
 type Payment struct {
 	ID              primitive.ObjectID  `bson:"_id,omitempty" json:"id,omitempty"`
+	IdempotencyKey  string              `bson:"idempotencyKey,omitempty" json:"-"`
+	RequestHash     string              `bson:"requestHash,omitempty" json:"-"`
 	Direction       PaymentDirection    `bson:"direction" json:"direction"`
 	Type            PaymentType         `bson:"type" json:"type"`
 	Reference       string              `bson:"reference" json:"reference"`
@@ -43,10 +45,28 @@ type Payment struct {
 }
 
 type PaymentAllocation struct {
-	ID           primitive.ObjectID `bson:"_id,omitempty" json:"id,omitempty"`
-	PaymentID    primitive.ObjectID `bson:"paymentId" json:"paymentId"`
-	DocumentType string             `bson:"documentType" json:"documentType"`
-	DocumentID   primitive.ObjectID `bson:"documentId" json:"documentId"`
-	Amount       float64            `bson:"amount" json:"amount"`
-	CreatedAt    time.Time          `bson:"createdAt" json:"createdAt"`
+	ID             primitive.ObjectID `bson:"_id,omitempty" json:"id,omitempty"`
+	IdempotencyKey string             `bson:"idempotencyKey,omitempty" json:"-"`
+	RequestHash    string             `bson:"requestHash,omitempty" json:"-"`
+	PaymentID      primitive.ObjectID `bson:"paymentId" json:"paymentId"`
+	DocumentType   string             `bson:"documentType" json:"documentType"`
+	DocumentID     primitive.ObjectID `bson:"documentId" json:"documentId"`
+	Amount         float64            `bson:"amount" json:"amount"`
+	CreatedAt      time.Time          `bson:"createdAt" json:"createdAt"`
+}
+
+type PaymentAllocationHistory struct {
+	ID              primitive.ObjectID `bson:"allocationId" json:"id"`
+	PaymentID       primitive.ObjectID `bson:"paymentId" json:"paymentId"`
+	DocumentType    string             `bson:"documentType" json:"documentType"`
+	DocumentID      primitive.ObjectID `bson:"documentId" json:"documentId"`
+	Amount          float64            `bson:"amount" json:"amount"`
+	AllocatedAt     time.Time          `bson:"allocatedAt" json:"allocatedAt"`
+	Reference       string             `bson:"reference" json:"reference"`
+	Direction       PaymentDirection   `bson:"direction" json:"direction"`
+	Type            PaymentType        `bson:"type" json:"type"`
+	PaymentAmount   float64            `bson:"paymentAmount" json:"paymentAmount"`
+	Currency        string             `bson:"currency" json:"currency"`
+	PaymentStatus   PaymentStatus      `bson:"paymentStatus" json:"paymentStatus"`
+	PaymentPostedAt time.Time          `bson:"paymentPostedAt" json:"paymentPostedAt"`
 }

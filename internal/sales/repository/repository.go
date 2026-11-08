@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/manufacturing-erp/backend/internal/sales/model"
+	apperrors "github.com/manufacturing-erp/backend/pkg/errors"
 	"github.com/manufacturing-erp/backend/pkg/query"
 	"go.mongodb.org/mongo-driver/bson"
 	"go.mongodb.org/mongo-driver/bson/primitive"
@@ -98,6 +99,53 @@ func (r *MongoRepository) Update(ctx context.Context, id primitive.ObjectID, pat
 	patch["updatedAt"] = time.Now().UTC()
 	_, err := r.collection.UpdateOne(ctx, bson.M{"_id": id, "deletedAt": bson.M{"$exists": false}}, bson.M{"$set": patch})
 	return err
+}
+
+func (r *MongoRepository) UpdateStatus(ctx context.Context, id primitive.ObjectID, expected string, patch bson.M) error {
+	patch["updatedAt"] = time.Now().UTC()
+	result, err := r.collection.UpdateOne(ctx, bson.M{
+		"_id": id, "status": expected, "deletedAt": bson.M{"$exists": false},
+	}, bson.M{"$set": patch})
+	if err != nil {
+		return err
+	}
+	if result.MatchedCount == 0 {
+		return apperrors.ErrConflict
+	}
+	return nil
+}
+
+func (r *MongoRepository) UpdatePaymentAllocationState(ctx context.Context, id primitive.ObjectID, expectedVersion int64, paymentStatus string) error {
+	result, err := r.collection.UpdateOne(ctx, bson.M{
+		"_id":       id,
+		"$or":       []bson.M{{"paymentAllocationVersion": expectedVersion}, {"paymentAllocationVersion": bson.M{"$exists": false}}},
+		"status":    bson.M{"$in": []string{string(model.StatusApproved), string(model.StatusInvoiced)}},
+		"deletedAt": bson.M{"$exists": false},
+	}, bson.M{
+		"$set": bson.M{"paymentStatus": paymentStatus, "updatedAt": time.Now().UTC()},
+		"$inc": bson.M{"paymentAllocationVersion": 1},
+	})
+	if err != nil {
+		return err
+	}
+	if result.MatchedCount == 0 {
+		return apperrors.ErrConflict
+	}
+	return nil
+}
+
+func (r *MongoRepository) SoftDeleteIfStatus(ctx context.Context, id primitive.ObjectID, expected string) error {
+	now := time.Now().UTC()
+	result, err := r.collection.UpdateOne(ctx, bson.M{
+		"_id": id, "status": expected, "deletedAt": bson.M{"$exists": false},
+	}, bson.M{"$set": bson.M{"deletedAt": now, "updatedAt": now}})
+	if err != nil {
+		return err
+	}
+	if result.MatchedCount == 0 {
+		return apperrors.ErrConflict
+	}
+	return nil
 }
 
 func (r *MongoRepository) SoftDelete(ctx context.Context, id primitive.ObjectID) error {

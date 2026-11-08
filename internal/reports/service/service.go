@@ -23,29 +23,62 @@ type Service struct {
 func New(salesRepo salesrepo.Repository, purchaseRepo purchasesrepo.Repository, inventoryRepo inventoryrepo.Repository) *Service {
 	return &Service{salesRepo: salesRepo, purchaseRepo: purchaseRepo, inventoryRepo: inventoryRepo}
 }
-func (s *Service) SalesReport(ctx context.Context, filters dto.ReportFilters) map[string]any {
-	docs, _, _ := s.salesRepo.List(ctx, query.Params{Filters: map[string]string{"from": filters.From, "to": filters.To}})
-	return map[string]any{"rows": filterSalesByRange(docs, filters), "count": len(filterSalesByRange(docs, filters))}
+
+func reportQueryParams(filters dto.ReportFilters) query.Params {
+	return query.Params{
+		Filters:   map[string]string{"from": filters.From, "to": filters.To},
+		SortBy:    "createdAt",
+		SortOrder: -1,
+	}
 }
-func (s *Service) PurchaseReport(ctx context.Context, filters dto.ReportFilters) map[string]any {
-	docs, _, _ := s.purchaseRepo.List(ctx, query.Params{Filters: map[string]string{"from": filters.From, "to": filters.To}})
-	return map[string]any{"rows": filterPurchasesByRange(docs, filters), "count": len(filterPurchasesByRange(docs, filters))}
+
+func (s *Service) SalesReport(ctx context.Context, filters dto.ReportFilters) (map[string]any, error) {
+	docs, _, err := s.salesRepo.List(ctx, reportQueryParams(filters))
+	if err != nil {
+		return nil, err
+	}
+	rows := filterSalesByRange(docs, filters)
+	return map[string]any{"rows": rows, "count": len(rows)}, nil
 }
-func (s *Service) InventoryReport(ctx context.Context, filters dto.ReportFilters) map[string]any {
-	items, _, _ := s.inventoryRepo.List(ctx, query.Params{Filters: map[string]string{"from": filters.From, "to": filters.To}})
-	return map[string]any{"rows": filterInventoryByRange(items, filters), "count": len(filterInventoryByRange(items, filters))}
+func (s *Service) PurchaseReport(ctx context.Context, filters dto.ReportFilters) (map[string]any, error) {
+	docs, _, err := s.purchaseRepo.List(ctx, reportQueryParams(filters))
+	if err != nil {
+		return nil, err
+	}
+	rows := filterPurchasesByRange(docs, filters)
+	return map[string]any{"rows": rows, "count": len(rows)}, nil
 }
-func (s *Service) CustomerStatement(ctx context.Context, filters dto.ReportFilters) map[string]any {
-	docs, _, _ := s.salesRepo.List(ctx, query.Params{Filters: map[string]string{"from": filters.From, "to": filters.To}})
-	return map[string]any{"rows": filterSalesByRange(docs, filters), "generatedAt": time.Now().UTC()}
+func (s *Service) InventoryReport(ctx context.Context, filters dto.ReportFilters) (map[string]any, error) {
+	items, _, err := s.inventoryRepo.List(ctx, reportQueryParams(filters))
+	if err != nil {
+		return nil, err
+	}
+	rows := filterInventoryByRange(items, filters)
+	return map[string]any{"rows": rows, "count": len(rows)}, nil
 }
-func (s *Service) SupplierStatement(ctx context.Context, filters dto.ReportFilters) map[string]any {
-	docs, _, _ := s.purchaseRepo.List(ctx, query.Params{Filters: map[string]string{"from": filters.From, "to": filters.To}})
-	return map[string]any{"rows": filterPurchasesByRange(docs, filters), "generatedAt": time.Now().UTC()}
+func (s *Service) CustomerStatement(ctx context.Context, filters dto.ReportFilters) (map[string]any, error) {
+	docs, _, err := s.salesRepo.List(ctx, reportQueryParams(filters))
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{"rows": filterSalesByRange(docs, filters), "generatedAt": time.Now().UTC()}, nil
 }
-func (s *Service) ProfitReport(ctx context.Context, filters dto.ReportFilters) map[string]any {
-	docs, _, _ := s.salesRepo.List(ctx, query.Params{Filters: map[string]string{"from": filters.From, "to": filters.To}})
-	purchases, _, _ := s.purchaseRepo.List(ctx, query.Params{Filters: map[string]string{"from": filters.From, "to": filters.To}})
+func (s *Service) SupplierStatement(ctx context.Context, filters dto.ReportFilters) (map[string]any, error) {
+	docs, _, err := s.purchaseRepo.List(ctx, reportQueryParams(filters))
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{"rows": filterPurchasesByRange(docs, filters), "generatedAt": time.Now().UTC()}, nil
+}
+func (s *Service) ProfitReport(ctx context.Context, filters dto.ReportFilters) (map[string]any, error) {
+	docs, _, err := s.salesRepo.List(ctx, reportQueryParams(filters))
+	if err != nil {
+		return nil, err
+	}
+	purchases, _, err := s.purchaseRepo.List(ctx, reportQueryParams(filters))
+	if err != nil {
+		return nil, err
+	}
 	salesDocs := filterSalesByRange(docs, filters)
 	purchaseDocs := filterPurchasesByRange(purchases, filters)
 	revenue := 0.0
@@ -56,7 +89,7 @@ func (s *Service) ProfitReport(ctx context.Context, filters dto.ReportFilters) m
 	for _, doc := range purchaseDocs {
 		expenses += doc.TotalAmount
 	}
-	return map[string]any{"revenue": revenue, "expenses": expenses, "profit": revenue - expenses}
+	return map[string]any{"revenue": revenue, "expenses": expenses, "profit": revenue - expenses}, nil
 }
 
 func filterSalesByRange(docs []salesmodel.SalesDocument, filters dto.ReportFilters) []salesmodel.SalesDocument {
@@ -113,7 +146,7 @@ func parseRange(filters dto.ReportFilters) (time.Time, time.Time) {
 	}
 	if filters.To != "" {
 		if parsed, err := time.Parse(time.DateOnly, filters.To); err == nil {
-			to = parsed.Add(24*time.Hour - time.Second)
+			to = parsed.AddDate(0, 0, 1)
 		}
 	}
 	return from, to
@@ -123,7 +156,7 @@ func withinRange(value time.Time, from, to time.Time) bool {
 	if !from.IsZero() && value.Before(from) {
 		return false
 	}
-	if !to.IsZero() && value.After(to) {
+	if !to.IsZero() && !value.Before(to) {
 		return false
 	}
 	return true

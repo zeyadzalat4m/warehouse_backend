@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/manufacturing-erp/backend/internal/customers/model"
+	apperrors "github.com/manufacturing-erp/backend/pkg/errors"
 	"github.com/manufacturing-erp/backend/pkg/query"
 	"go.mongodb.org/mongo-driver/bson"
 	"go.mongodb.org/mongo-driver/bson/primitive"
@@ -95,7 +96,7 @@ func (r *MongoRepository) List(ctx context.Context, qp query.Params) ([]model.Cu
 		return nil, 0, err
 	}
 	defer cursor.Close(ctx)
-	var customers []model.Customer
+	customers := make([]model.Customer, 0)
 	if err := cursor.All(ctx, &customers); err != nil {
 		return nil, 0, err
 	}
@@ -106,6 +107,20 @@ func (r *MongoRepository) Update(ctx context.Context, id primitive.ObjectID, pat
 	patch["updatedAt"] = time.Now().UTC()
 	_, err := r.collection.UpdateOne(ctx, bson.M{"_id": id, "deletedAt": bson.M{"$exists": false}}, bson.M{"$set": patch})
 	return err
+}
+
+func (r *MongoRepository) AdjustBalance(ctx context.Context, id primitive.ObjectID, delta float64) error {
+	result, err := r.collection.UpdateOne(ctx, bson.M{"_id": id, "deletedAt": bson.M{"$exists": false}}, bson.M{
+		"$inc": bson.M{"currentBalance": delta},
+		"$set": bson.M{"updatedAt": time.Now().UTC()},
+	})
+	if err != nil {
+		return err
+	}
+	if result.MatchedCount == 0 {
+		return apperrors.ErrNotFound
+	}
+	return nil
 }
 
 func (r *MongoRepository) SoftDelete(ctx context.Context, id primitive.ObjectID) error {

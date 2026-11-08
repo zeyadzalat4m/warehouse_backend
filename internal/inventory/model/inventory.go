@@ -35,3 +35,12 @@ type InventoryItem struct {
 	UpdatedAt         time.Time              `bson:"updatedAt" json:"updatedAt"`
 	DeletedAt         *time.Time             `bson:"deletedAt,omitempty" json:"deletedAt,omitempty"`
 }
+
+type InventoryOperation struct {
+	ID          primitive.ObjectID `bson:"_id,omitempty"`
+	ActorID     primitive.ObjectID `bson:"actorId"`
+	KeyHash     string             `bson:"keyHash"`
+	RequestHash string             `bson:"requestHash"`
+	Result      *InventoryItem     `bson:"result,omitempty"`
+	CreatedAt   time.Time          `bson:"createdAt"`
+}

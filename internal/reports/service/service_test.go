@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -25,7 +26,10 @@ func TestSalesReportAppliesDateRangeFilters(t *testing.T) {
 	inventoryRepo := stubInventoryRepo{}
 
 	svc := New(salesRepo, purchaseRepo, inventoryRepo)
-	result := svc.SalesReport(context.Background(), dto.ReportFilters{From: "2026-06-10", To: "2026-06-10"})
+	result, err := svc.SalesReport(context.Background(), dto.ReportFilters{From: "2026-06-10", To: "2026-06-10"})
+	if err != nil {
+		t.Fatalf("sales report returned error: %v", err)
+	}
 	rows, ok := result["rows"].([]salesmodel.SalesDocument)
 	if !ok {
 		t.Fatalf("expected rows to be []salesmodel.SalesDocument, got %T", result["rows"])
@@ -35,14 +39,55 @@ func TestSalesReportAppliesDateRangeFilters(t *testing.T) {
 	}
 }
 
-type stubSalesRepo struct{ docs []salesmodel.SalesDocument }
+func TestSalesReportIncludesLastMillisecondOfToDate(t *testing.T) {
+	endOfDay := time.Date(2026, 6, 10, 23, 59, 59, 999999000, time.UTC)
+	nextDay := time.Date(2026, 6, 11, 0, 0, 0, 0, time.UTC)
+	svc := New(stubSalesRepo{docs: []salesmodel.SalesDocument{
+		{DocumentNumber: "LAST-MILLISECOND", IssueDate: endOfDay},
+		{DocumentNumber: "NEXT-DAY", IssueDate: nextDay},
+	}}, stubPurchaseRepo{}, stubInventoryRepo{})
+
+	result, err := svc.SalesReport(context.Background(), dto.ReportFilters{From: "2026-06-10", To: "2026-06-10"})
+	if err != nil {
+		t.Fatalf("sales report returned error: %v", err)
+	}
+	rows := result["rows"].([]salesmodel.SalesDocument)
+	if len(rows) != 1 || rows[0].DocumentNumber != "LAST-MILLISECOND" {
+		t.Fatalf("sales report date boundary rows = %#v, want only the last millisecond of the requested day", rows)
+	}
+}
+
+func TestSalesReportPropagatesRepositoryErrors(t *testing.T) {
+	expected := errors.New("sales store unavailable")
+	svc := New(stubSalesRepo{err: expected}, stubPurchaseRepo{}, stubInventoryRepo{})
+
+	_, err := svc.SalesReport(context.Background(), dto.ReportFilters{})
+	if !errors.Is(err, expected) {
+		t.Fatalf("expected repository error to propagate, got %v", err)
+	}
+}
+
+func TestProfitReportPropagatesPurchaseRepositoryErrors(t *testing.T) {
+	expected := errors.New("purchase store unavailable")
+	svc := New(stubSalesRepo{}, stubPurchaseRepo{err: expected}, stubInventoryRepo{})
+
+	_, err := svc.ProfitReport(context.Background(), dto.ReportFilters{})
+	if !errors.Is(err, expected) {
+		t.Fatalf("expected repository error to propagate, got %v", err)
+	}
+}
+
+type stubSalesRepo struct {
+	docs []salesmodel.SalesDocument
+	err  error
+}
 
 func (s stubSalesRepo) Create(context.Context, *salesmodel.SalesDocument) error { return nil }
 func (s stubSalesRepo) FindByID(context.Context, primitive.ObjectID) (*salesmodel.SalesDocument, error) {
 	return nil, mongo.ErrNoDocuments
 }
 func (s stubSalesRepo) List(context.Context, query.Params) ([]salesmodel.SalesDocument, int64, error) {
-	return s.docs, int64(len(s.docs)), nil
+	return s.docs, int64(len(s.docs)), s.err
 }
 func (s stubSalesRepo) Update(context.Context, primitive.ObjectID, bson.M) error { return nil }
 func (s stubSalesRepo) SoftDelete(context.Context, primitive.ObjectID) error     { return nil }
@@ -54,6 +99,7 @@ var _ salesrepo.Repository = stubSalesRepo{}
 
 type stubPurchaseRepo struct {
 	docs []purchasesmodel.PurchaseDocument
+	err  error
 }
 
 func (s stubPurchaseRepo) Create(context.Context, *purchasesmodel.PurchaseDocument) error { return nil }
@@ -61,7 +107,7 @@ func (s stubPurchaseRepo) FindByID(context.Context, primitive.ObjectID) (*purcha
 	return nil, mongo.ErrNoDocuments
 }
 func (s stubPurchaseRepo) List(context.Context, query.Params) ([]purchasesmodel.PurchaseDocument, int64, error) {
-	return s.docs, int64(len(s.docs)), nil
+	return s.docs, int64(len(s.docs)), s.err
 }
 func (s stubPurchaseRepo) Update(context.Context, primitive.ObjectID, bson.M) error { return nil }
 func (s stubPurchaseRepo) SoftDelete(context.Context, primitive.ObjectID) error     { return nil }

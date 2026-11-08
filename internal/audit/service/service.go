@@ -18,8 +18,8 @@ func New(repo repository.Repository) *Service {
 	return &Service{repo: repo}
 }
 
-func (s *Service) Record(ctx context.Context, actorID *primitive.ObjectID, action, entity, entityID, ip, userAgent string, oldValue, newValue bson.M) {
-	_ = s.repo.Log(ctx, model.AuditLog{
+func (s *Service) Record(ctx context.Context, actorID *primitive.ObjectID, action, entity, entityID, ip, userAgent string, oldValue, newValue bson.M) error {
+	return s.repo.Log(ctx, model.AuditLog{
 		ID:         primitive.NewObjectID(),
 		ActorID:    actorID,
 		Action:     action,

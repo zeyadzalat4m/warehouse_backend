@@ -22,10 +22,11 @@ type UpdateAccountRequest struct {
 }
 
 type CreateJournalEntryRequest struct {
-	EntryDate string                    `json:"entryDate" binding:"required"`
-	Reference string                    `json:"reference,omitempty"`
-	Notes     string                    `json:"notes,omitempty"`
-	Lines     []JournalEntryLineRequest `json:"lines" binding:"required,dive"`
+	EntryDate      string                    `json:"entryDate" binding:"required"`
+	IdempotencyKey string                    `json:"-"`
+	Reference      string                    `json:"reference,omitempty"`
+	Notes          string                    `json:"notes,omitempty"`
+	Lines          []JournalEntryLineRequest `json:"lines" binding:"required,dive"`
 }
 
 type JournalEntryLineRequest struct {
@@ -36,21 +37,23 @@ type JournalEntryLineRequest struct {
 }
 
 type CreatePaymentRequest struct {
-	Direction  string              `json:"direction" binding:"required"`
-	Type       string              `json:"type,omitempty"`
-	Reference  string              `json:"reference,omitempty"`
-	CustomerID *primitive.ObjectID `json:"customerId,omitempty"`
-	SupplierID *primitive.ObjectID `json:"supplierId,omitempty"`
-	Amount     float64             `json:"amount" binding:"required"`
-	Currency   string              `json:"currency,omitempty"`
-	Notes      string              `json:"notes,omitempty"`
+	IdempotencyKey string              `json:"-"`
+	Direction      string              `json:"direction" binding:"required"`
+	Type           string              `json:"type,omitempty"`
+	Reference      string              `json:"reference,omitempty"`
+	CustomerID     *primitive.ObjectID `json:"customerId,omitempty"`
+	SupplierID     *primitive.ObjectID `json:"supplierId,omitempty"`
+	Amount         float64             `json:"amount" binding:"required"`
+	Currency       string              `json:"currency,omitempty"`
+	Notes          string              `json:"notes,omitempty"`
 }
 
 type AllocatePaymentRequest struct {
-	PaymentID    primitive.ObjectID `json:"paymentId" binding:"required"`
-	DocumentType string             `json:"documentType" binding:"required"`
-	DocumentID   primitive.ObjectID `json:"documentId" binding:"required"`
-	Amount       float64            `json:"amount" binding:"required"`
+	IdempotencyKey string             `json:"-"`
+	PaymentID      primitive.ObjectID `json:"paymentId" binding:"required"`
+	DocumentType   string             `json:"documentType" binding:"required"`
+	DocumentID     primitive.ObjectID `json:"documentId" binding:"required"`
+	Amount         float64            `json:"amount" binding:"required"`
 }
 
 type FiscalPeriodRequest struct {

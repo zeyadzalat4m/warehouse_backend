@@ -77,6 +77,15 @@ func (f *fakeProductRepository) Update(_ context.Context, id primitive.ObjectID,
 	}
 	return nil
 }
+func (f *fakeProductRepository) AdjustCurrentStock(_ context.Context, id primitive.ObjectID, delta int64) error {
+	product, ok := f.products[id]
+	if !ok {
+		return mongo.ErrNoDocuments
+	}
+	product.CurrentStock += delta
+	f.products[id] = product
+	return nil
+}
 func (f *fakeProductRepository) SoftDelete(_ context.Context, id primitive.ObjectID) error {
 	product, ok := f.products[id]
 	if !ok {
@@ -125,9 +134,62 @@ func TestUpdateRejectsEmptyPatch(t *testing.T) {
 	if err != nil {
 		t.Fatalf("setup create failed: %v", err)
 	}
-
 	err = svc.Update(context.Background(), created.ID, dto.UpdateProductRequest{}, AuditContext{})
 	if err != errors.ErrInvalidRequest {
 		t.Fatalf("expected invalid request error, got %v", err)
 	}
 }
+
+func TestCreateRejectsInvalidNumericValuesAndStatus(t *testing.T) {
+	tests := []struct {
+		name string
+		req  dto.CreateProductRequest
+	}{
+		{name: "negative cost", req: dto.CreateProductRequest{Code: "P1", Name: "Widget", CostPrice: -1, SellingPrice: 2}},
+		{name: "negative selling price", req: dto.CreateProductRequest{Code: "P1", Name: "Widget", CostPrice: 1, SellingPrice: -2}},
+		{name: "negative reorder level", req: dto.CreateProductRequest{Code: "P1", Name: "Widget", CostPrice: 1, SellingPrice: 2, ReorderLevel: -1}},
+		{name: "invalid status", req: dto.CreateProductRequest{Code: "P1", Name: "Widget", CostPrice: 1, SellingPrice: 2, Status: "archived"}},
+		{name: "blank name", req: dto.CreateProductRequest{Code: "P1", Name: "  ", CostPrice: 1, SellingPrice: 2}},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			_, err := New(&fakeProductRepository{}, nil).Create(context.Background(), test.req, AuditContext{})
+			if err != errors.ErrInvalidRequest {
+				t.Fatalf("expected invalid request, got %v", err)
+			}
+		})
+	}
+}
+
+func TestUpdateRejectsInvalidNumericValuesAndStatus(t *testing.T) {
+	repo := &fakeProductRepository{}
+	svc := New(repo, nil)
+	created, err := svc.Create(context.Background(), dto.CreateProductRequest{Code: "P1", Name: "Widget", CostPrice: 1, SellingPrice: 2}, AuditContext{})
+	if err != nil {
+		t.Fatalf("setup create failed: %v", err)
+	}
+
+	tests := []struct {
+		name string
+		req  dto.UpdateProductRequest
+	}{
+		{name: "negative cost", req: dto.UpdateProductRequest{CostPrice: float64Pointer(-1)}},
+		{name: "negative selling price", req: dto.UpdateProductRequest{SellingPrice: float64Pointer(-1)}},
+		{name: "negative reorder level", req: dto.UpdateProductRequest{ReorderLevel: int64Pointer(-1)}},
+		{name: "invalid status", req: dto.UpdateProductRequest{Status: "archived"}},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			err := svc.Update(context.Background(), created.ID, test.req, AuditContext{})
+			if err != errors.ErrInvalidRequest {
+				t.Fatalf("expected invalid request, got %v", err)
+			}
+		})
+	}
+}
+
+func float64Pointer(value float64) *float64 { return &value }
+
+func int64Pointer(value int64) *int64 { return &value }

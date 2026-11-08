@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"fmt"
+	"math"
 	"strings"
 	"time"
 
@@ -59,18 +60,25 @@ func New(repo repository.Repository, inventoryRepo inventoryrepo.Repository, aud
 
 func (s *Service) Create(ctx context.Context, req dto.CreateSalesDocumentRequest, auditCtx AuditContext) (*salesmodel.SalesDocument, error) {
 	if len(req.Items) == 0 {
-		return nil, errors.ErrInvalidRequest
+		return nil, invalidRequest("at least one sales item is required")
+	}
+	if !validRate(req.DiscountRate) || !validRate(req.TaxRate) {
+		return nil, invalidRequest("discount and tax rates must be between 0 and 100")
 	}
 	docType := strings.ToLower(strings.TrimSpace(req.DocType))
 	if docType == "" {
-		return nil, errors.ErrInvalidRequest
+		return nil, invalidRequest("document type is required")
 	}
 	items := make([]salesmodel.SalesItem, 0, len(req.Items))
 	for _, item := range req.Items {
-		if item.Quantity <= 0 || item.UnitPrice < 0 {
-			return nil, errors.ErrInvalidRequest
+		if item.Quantity <= 0 || item.UnitPrice < 0 || !finite(item.UnitPrice) ||
+			!validRate(item.DiscountRate) || !validRate(item.TaxRate) {
+			return nil, invalidRequest("each item must have a positive quantity, a non-negative unit price, and discount and tax rates between 0 and 100")
 		}
 		lineTotal := float64(item.Quantity) * item.UnitPrice
+		if !finite(lineTotal) {
+			return nil, invalidRequest("an item total is too large")
+		}
 		items = append(items, salesmodel.SalesItem{ID: primitive.NewObjectID(), ProductID: item.ProductID, WarehouseID: item.WarehouseID, Quantity: item.Quantity, UnitPrice: item.UnitPrice, DiscountRate: item.DiscountRate, TaxRate: item.TaxRate, Description: item.Description, LineTotal: lineTotal})
 	}
 	if docType != string(salesmodel.DocumentTypeQuotation) && docType != string(salesmodel.DocumentTypeReturn) {
@@ -78,10 +86,9 @@ func (s *Service) Create(ctx context.Context, req dto.CreateSalesDocumentRequest
 			return nil, err
 		}
 	}
-	number := s.nextDocumentNumber(ctx, docType)
 	now := time.Now().UTC()
 	dueDate := now.Add(30 * 24 * time.Hour)
-	doc := &salesmodel.SalesDocument{DocType: docType, DocumentNumber: number, CustomerID: req.CustomerID, WarehouseID: req.WarehouseID, IssueDate: now, DueDate: dueDate, Currency: strings.ToUpper(strings.TrimSpace(req.Currency)), Status: string(salesmodel.StatusDraft), PaymentStatus: string(salesmodel.PaymentPending), DiscountRate: req.DiscountRate, TaxRate: req.TaxRate, Notes: req.Notes}
+	doc := &salesmodel.SalesDocument{DocType: docType, CustomerID: req.CustomerID, WarehouseID: req.WarehouseID, IssueDate: now, DueDate: dueDate, Currency: strings.ToUpper(strings.TrimSpace(req.Currency)), Status: string(salesmodel.StatusDraft), PaymentStatus: string(salesmodel.PaymentPending), DiscountRate: req.DiscountRate, TaxRate: req.TaxRate, Notes: req.Notes}
 	if req.IssueDate != nil {
 		doc.IssueDate = *req.IssueDate
 	}
@@ -98,14 +105,25 @@ func (s *Service) Create(ctx context.Context, req dto.CreateSalesDocumentRequest
 	doc.DiscountAmount = s.discountAmount(doc.Subtotal, doc.DiscountRate)
 	doc.TaxAmount = s.taxAmount(doc.Subtotal-doc.DiscountAmount, doc.TaxRate)
 	doc.TotalAmount = doc.Subtotal - doc.DiscountAmount + doc.TaxAmount
-	if err := s.repo.Create(ctx, doc); err != nil {
-		if mongo.IsDuplicateKeyError(err) {
-			return nil, errors.ErrConflict
-		}
-		return nil, err
+	if !finite(doc.TotalAmount) || doc.TotalAmount < 0 {
+		return nil, invalidRequest("sales document total is invalid")
 	}
-	s.record(ctx, auditCtx, "Sales.Document.Create", doc.ID.Hex(), nil, bson.M{"number": doc.DocumentNumber})
-	return doc, nil
+	for attempt := 0; attempt < 10; attempt++ {
+		documentNumber, err := s.nextDocumentNumber(ctx, docType)
+		if err != nil {
+			return nil, err
+		}
+		doc.DocumentNumber = documentNumber
+		if err := s.repo.Create(ctx, doc); err != nil {
+			if mongo.IsDuplicateKeyError(err) {
+				continue
+			}
+			return nil, err
+		}
+		s.record(ctx, auditCtx, "Sales.Document.Create", doc.ID.Hex(), nil, bson.M{"number": doc.DocumentNumber})
+		return doc, nil
+	}
+	return nil, errors.ErrConflict
 }
 
 func (s *Service) FindByID(ctx context.Context, id primitive.ObjectID) (*salesmodel.SalesDocument, error) {
@@ -125,17 +143,23 @@ func (s *Service) Update(ctx context.Context, id primitive.ObjectID, req dto.Upd
 	if err != nil {
 		return err
 	}
+	if req.Status == string(salesmodel.StatusApproved) {
+		return errors.ErrInvalidRequest
+	}
 	patch := bson.M{}
 	if req.Status != "" {
 		patch["status"] = req.Status
 	}
-	if req.PaymentStatus != "" {
-		patch["paymentStatus"] = req.PaymentStatus
-	}
 	if req.DiscountRate != nil {
+		if !validRate(*req.DiscountRate) {
+			return errors.ErrInvalidRequest
+		}
 		patch["discountRate"] = *req.DiscountRate
 	}
 	if req.TaxRate != nil {
+		if !validRate(*req.TaxRate) {
+			return errors.ErrInvalidRequest
+		}
 		patch["taxRate"] = *req.TaxRate
 	}
 	if req.Notes != "" {
@@ -144,17 +168,96 @@ func (s *Service) Update(ctx context.Context, id primitive.ObjectID, req dto.Upd
 	if len(patch) == 0 {
 		return errors.ErrInvalidRequest
 	}
-	if req.Status != "" && req.Status != oldDoc.Status {
-		if err := s.handleStatusTransition(ctx, oldDoc, req.Status, patch, auditCtx); err != nil {
-			return err
+	if req.Status != "" {
+		if req.Status == oldDoc.Status {
+			if len(patch) == 1 {
+				return nil
+			}
+			delete(patch, "status")
+			if err := s.applyTotalRecalculation(ctx, id, oldDoc, patch); err != nil {
+				return err
+			}
+			s.record(ctx, auditCtx, "Sales.Document.Edit", id.Hex(), bson.M{"number": oldDoc.DocumentNumber, "status": oldDoc.Status}, patch)
+			return nil
+		}
+		transitionErr := s.withTransaction(ctx, func(tx context.Context) error {
+			current, err := s.repo.FindByID(tx, id)
+			if err != nil {
+				return err
+			}
+			return s.handleStatusTransition(tx, current, req.Status, patch, auditCtx)
+		})
+		if transitionErr != nil {
+			return transitionErr
 		}
 		s.record(ctx, auditCtx, "Sales.Document.Edit", id.Hex(), bson.M{"number": oldDoc.DocumentNumber, "status": oldDoc.Status}, patch)
 		return nil
 	}
-	if err := s.repo.Update(ctx, id, patch); err != nil {
+	if err := s.applyTotalRecalculation(ctx, id, oldDoc, patch); err != nil {
 		return err
 	}
 	s.record(ctx, auditCtx, "Sales.Document.Edit", id.Hex(), bson.M{"number": oldDoc.DocumentNumber, "status": oldDoc.Status}, patch)
+	return nil
+}
+
+func (s *Service) applyTotalRecalculation(ctx context.Context, id primitive.ObjectID, oldDoc *salesmodel.SalesDocument, patch bson.M) error {
+	if patch == nil {
+		patch = bson.M{}
+	}
+	hasDiscount := false
+	hasTax := false
+	if rate, ok := patch["discountRate"]; ok {
+		if val, okVal := rate.(float64); okVal {
+			if !validRate(val) {
+				return errors.ErrInvalidRequest
+			}
+			hasDiscount = true
+		} else {
+			return errors.ErrInvalidRequest
+		}
+	}
+	if rate, ok := patch["taxRate"]; ok {
+		if val, okVal := rate.(float64); okVal {
+			if !validRate(val) {
+				return errors.ErrInvalidRequest
+			}
+			hasTax = true
+		} else {
+			return errors.ErrInvalidRequest
+		}
+	}
+	if !hasDiscount && !hasTax && len(patch) == 0 {
+		return errors.ErrInvalidRequest
+	}
+	if oldDoc.Status == string(salesmodel.StatusApproved) || oldDoc.Status == string(salesmodel.StatusInvoiced) || oldDoc.Status == string(salesmodel.StatusCancelled) || oldDoc.Status == string(salesmodel.StatusClosed) {
+		if hasDiscount || hasTax {
+			return errors.ErrInvalidRequest
+		}
+	}
+	current := *oldDoc
+	if rate, ok := patch["discountRate"]; ok {
+		current.DiscountRate = rate.(float64)
+	}
+	if rate, ok := patch["taxRate"]; ok {
+		current.TaxRate = rate.(float64)
+	}
+	if note, ok := patch["notes"]; ok {
+		current.Notes = note.(string)
+	}
+	current.Subtotal = s.subtotal(current.Items)
+	current.DiscountAmount = s.discountAmount(current.Subtotal, current.DiscountRate)
+	current.TaxAmount = s.taxAmount(current.Subtotal-current.DiscountAmount, current.TaxRate)
+	current.TotalAmount = current.Subtotal - current.DiscountAmount + current.TaxAmount
+	if !finite(current.TotalAmount) || current.TotalAmount < 0 {
+		return errors.ErrInvalidRequest
+	}
+	patch["subtotal"] = current.Subtotal
+	patch["discountAmount"] = current.DiscountAmount
+	patch["taxAmount"] = current.TaxAmount
+	patch["totalAmount"] = current.TotalAmount
+	if err := s.repo.Update(ctx, id, patch); err != nil {
+		return err
+	}
 	return nil
 }
 
@@ -163,108 +266,147 @@ func (s *Service) Delete(ctx context.Context, id primitive.ObjectID, auditCtx Au
 	if err != nil {
 		return err
 	}
-	if err := s.repo.SoftDelete(ctx, id); err != nil {
+	if oldDoc.Status == string(salesmodel.StatusApproved) || oldDoc.Status == string(salesmodel.StatusInvoiced) {
+		return errors.ErrInvalidRequest
+	}
+	if err := s.softDeleteIfStatus(ctx, id, oldDoc.Status); err != nil {
 		return err
 	}
 	s.record(ctx, auditCtx, "Sales.Document.Delete", id.Hex(), bson.M{"number": oldDoc.DocumentNumber, "status": oldDoc.Status}, nil)
 	return nil
 }
 
+func (s *Service) ApproveFromApproval(ctx context.Context, id primitive.ObjectID, auditCtx AuditContext) error {
+	doc, err := s.FindByID(ctx, id)
+	if err != nil {
+		return err
+	}
+	if doc.Status != string(salesmodel.StatusDraft) {
+		return errors.ErrConflict
+	}
+	return s.approveDocument(ctx, doc, bson.M{"status": string(salesmodel.StatusApproved)}, auditCtx)
+}
+
+func (s *Service) ValidateApprovalInventory(ctx context.Context, doc *salesmodel.SalesDocument) error {
+	if doc == nil {
+		return invalidRequest("sales document is required for approval")
+	}
+	if doc.DocType == string(salesmodel.DocumentTypeReturn) {
+		return nil
+	}
+	return s.ensureAvailableStock(ctx, doc.Items)
+}
+
 func (s *Service) ensureAvailableStock(ctx context.Context, items []salesmodel.SalesItem) error {
-	for _, item := range items {
-		stock, err := s.inventoryRepo.FindByProductAndWarehouse(ctx, item.ProductID, item.WarehouseID)
+	if s.inventoryRepo == nil {
+		return nil
+	}
+	expected := aggregateSalesQuantities(items)
+	for key, qty := range expected {
+		stock, err := s.inventoryRepo.FindByProductAndWarehouse(ctx, key.productID, key.warehouseID)
 		if err != nil {
 			if err == mongo.ErrNoDocuments {
-				return errors.ErrInvalidRequest
+				return invalidRequest("no inventory found for product %s in warehouse %s", key.productID.Hex(), key.warehouseID.Hex())
 			}
 			return err
 		}
-		if s.availableQuantity(stock) < item.Quantity {
-			return errors.ErrInvalidRequest
+		available := s.availableQuantity(stock)
+		if available < qty {
+			return invalidRequest("insufficient inventory for product %s in warehouse %s: requested %d, available %d", key.productID.Hex(), key.warehouseID.Hex(), qty, available)
 		}
 	}
 	return nil
 }
 
+func invalidRequest(format string, args ...any) error {
+	return fmt.Errorf("%w: %s", errors.ErrInvalidRequest, fmt.Sprintf(format, args...))
+}
+
 func (s *Service) handleStatusTransition(ctx context.Context, doc *salesmodel.SalesDocument, newStatus string, patch bson.M, auditCtx AuditContext) error {
-	switch newStatus {
-	case string(salesmodel.StatusApproved):
-		return s.approveDocument(ctx, doc, patch, auditCtx)
-	case string(salesmodel.StatusInvoiced):
-		if err := s.validateWorkflow(ctx, doc); err != nil {
+	if newStatus == string(salesmodel.StatusInvoiced) && doc.Status == string(salesmodel.StatusApproved) {
+		if err := s.updateStatus(ctx, doc.ID, doc.Status, patch); err != nil {
 			return err
 		}
-		if err := s.reserveInventory(ctx, doc); err != nil {
+		return s.recordRequired(ctx, auditCtx, "Sales.Document.Invoiced", doc.ID.Hex(), bson.M{"status": doc.Status}, bson.M{"status": newStatus})
+	}
+	if newStatus == string(salesmodel.StatusCancelled) &&
+		(doc.Status == string(salesmodel.StatusApproved) || doc.Status == string(salesmodel.StatusInvoiced)) {
+		if s.accountsRepo != nil {
+			allocated, err := s.accountsRepo.AllocationTotalForDocument(ctx, doc.DocType, doc.ID)
+			if err != nil {
+				return err
+			}
+			if allocated > 1e-8 {
+				return errors.ErrConflict
+			}
+		}
+		if doc.DocType == string(salesmodel.DocumentTypeReturn) {
+			if err := s.reverseReturn(ctx, doc); err != nil {
+				return err
+			}
+		} else {
+			if err := s.reverseInvoice(ctx, doc); err != nil {
+				return err
+			}
+		}
+		if err := s.updateStatus(ctx, doc.ID, doc.Status, patch); err != nil {
 			return err
 		}
-		if err := s.consumeInventory(ctx, doc); err != nil {
+		return s.recordRequired(ctx, auditCtx, "Sales.Document.Cancelled", doc.ID.Hex(), bson.M{"status": doc.Status}, bson.M{"status": newStatus})
+	}
+	return errors.ErrInvalidRequest
+}
+
+func (s *Service) approveDocument(ctx context.Context, doc *salesmodel.SalesDocument, patch bson.M, auditCtx AuditContext) error {
+	if doc.TotalAmount < 0 || !finite(doc.TotalAmount) {
+		return invalidRequest("sales document total is invalid")
+	}
+	if err := s.validateCustomer(ctx, doc); err != nil {
+		return err
+	}
+	if err := s.validateProducts(ctx, doc); err != nil {
+		return err
+	}
+	if err := s.validateWarehouses(ctx, doc); err != nil {
+		return err
+	}
+	if doc.DocType == string(salesmodel.DocumentTypeReturn) {
+		if err := s.restoreInventory(ctx, doc); err != nil {
+			return err
+		}
+		if err := s.updateProductCurrentStock(ctx, doc, true); err != nil {
+			return err
+		}
+		if err := s.updateCustomerBalance(ctx, doc, true); err != nil {
 			return err
 		}
 		if err := s.createAccountingEntry(ctx, doc); err != nil {
 			return err
 		}
-		if err := s.updateCustomerBalance(ctx, doc, false); err != nil {
+		if err := s.saveAuditLog(ctx, auditCtx, doc); err != nil {
 			return err
 		}
-		return s.repo.Update(ctx, doc.ID, patch)
-	case string(salesmodel.StatusCancelled), string(salesmodel.StatusDraft):
-		if doc.Status == string(salesmodel.StatusInvoiced) {
-			if err := s.reverseInvoice(ctx, doc); err != nil {
-				return err
-			}
-			return s.repo.Update(ctx, doc.ID, patch)
-		}
-		if doc.Status == string(salesmodel.StatusApproved) {
-			if err := s.releaseReservation(ctx, doc); err != nil {
-				return err
-			}
-			return s.repo.Update(ctx, doc.ID, patch)
-		}
-		return s.repo.Update(ctx, doc.ID, patch)
-	default:
-		return s.repo.Update(ctx, doc.ID, patch)
-	}
-}
-
-func (s *Service) approveDocument(ctx context.Context, doc *salesmodel.SalesDocument, patch bson.M, auditCtx AuditContext) error {
-	if err := s.validateCustomer(ctx, doc); err != nil {
-		fmt.Println("validateCustomer:", err)
-		return err
-	}
-	if err := s.validateProducts(ctx, doc); err != nil {
-		fmt.Println("validateProducts:", err)
-		return err
-	}
-	if err := s.validateWarehouses(ctx, doc); err != nil {
-		fmt.Println("validateWarehouses:", err)
-		return err
+		return s.updateStatus(ctx, doc.ID, doc.Status, patch)
 	}
 	if err := s.verifyInventoryQuantities(ctx, doc); err != nil {
-		fmt.Println("verifyInventoryQuantities:", err)
 		return err
 	}
 	if err := s.deductInventory(ctx, doc); err != nil {
-		fmt.Println("deductInventory:", err)
 		return err
 	}
-	if err := s.updateProductCurrentStock(ctx, doc); err != nil {
-		fmt.Println("updateProductCurrentStock:", err)
+	if err := s.updateProductCurrentStock(ctx, doc, false); err != nil {
 		return err
 	}
 	if err := s.updateCustomerBalance(ctx, doc, false); err != nil {
-		fmt.Println("updateCustomerBalance:", err)
 		return err
 	}
 	if err := s.createAccountingEntry(ctx, doc); err != nil {
-		fmt.Println("createAccountingEntry:", err)
 		return err
 	}
 	if err := s.saveAuditLog(ctx, auditCtx, doc); err != nil {
-		fmt.Println("saveAuditLog:", err)
 		return err
 	}
-	fmt.Println("10. update status")
-	return s.repo.Update(ctx, doc.ID, patch)
+	return s.updateStatus(ctx, doc.ID, doc.Status, patch)
 }
 
 func (s *Service) validateCustomer(ctx context.Context, doc *salesmodel.SalesDocument) error {
@@ -276,10 +418,13 @@ func (s *Service) validateCustomer(ctx context.Context, doc *salesmodel.SalesDoc
 		return err
 	}
 	if customer.Status != "active" {
-		return errors.ErrInvalidRequest
+		return invalidRequest("customer is inactive")
+	}
+	if doc.DocType == string(salesmodel.DocumentTypeReturn) {
+		return nil
 	}
 	if customer.CreditLimit > 0 && customer.CurrentBalance+doc.TotalAmount > customer.CreditLimit {
-		return errors.ErrInvalidRequest
+		return invalidRequest("customer credit limit exceeded")
 	}
 	return nil
 }
@@ -294,7 +439,7 @@ func (s *Service) validateProducts(ctx context.Context, doc *salesmodel.SalesDoc
 			return err
 		}
 		if product.Status != "active" {
-			return errors.ErrInvalidRequest
+			return invalidRequest("product %s is inactive", product.Name)
 		}
 	}
 	return nil
@@ -310,43 +455,32 @@ func (s *Service) validateWarehouses(ctx context.Context, doc *salesmodel.SalesD
 			return err
 		}
 		if warehouse.Status != "active" {
-			return errors.ErrInvalidRequest
+			return invalidRequest("warehouse %s is inactive", warehouse.Name)
 		}
 	}
 	return nil
 }
 
 func (s *Service) verifyInventoryQuantities(ctx context.Context, doc *salesmodel.SalesDocument) error {
-	for _, item := range doc.Items {
-		if s.inventoryRepo == nil {
-			continue
-		}
-		stock, err := s.inventoryRepo.FindByProductAndWarehouse(ctx, item.ProductID, item.WarehouseID)
-		if err != nil {
-			if err == mongo.ErrNoDocuments {
-				return errors.ErrInvalidRequest
-			}
-			return err
-		}
-		if s.availableQuantity(stock) < item.Quantity {
-			return errors.ErrInvalidRequest
-		}
-	}
-	return nil
+	return s.ensureAvailableStock(ctx, doc.Items)
 }
 
 func (s *Service) deductInventory(ctx context.Context, doc *salesmodel.SalesDocument) error {
-	for _, item := range doc.Items {
-		stock, err := s.inventoryRepo.FindByProductAndWarehouse(ctx, item.ProductID, item.WarehouseID)
+	expected := aggregateSalesQuantities(doc.Items)
+	for key, qty := range expected {
+		stock, err := s.inventoryRepo.FindByProductAndWarehouse(ctx, key.productID, key.warehouseID)
 		if err != nil {
 			return err
 		}
-		newQty := stock.QuantityOnHand - item.Quantity
-		newAvailable := stock.AvailableQuantity - item.Quantity
-		if newAvailable < 0 {
-			newAvailable = 0
+		if s.availableQuantity(stock) < qty {
+			return errors.ErrConflict
 		}
-		transaction := inventorymodel.InventoryTransaction{ID: primitive.NewObjectID(), Type: "sale", Reference: doc.DocumentNumber, Quantity: item.Quantity, UnitCost: stock.AverageCost, Notes: "Sales approval", CreatedAt: time.Now().UTC()}
+		newQty := stock.QuantityOnHand - qty
+		newAvailable := s.availableQuantity(stock) - qty
+		if newQty < 0 || newAvailable < 0 {
+			return errors.ErrConflict
+		}
+		transaction := inventorymodel.InventoryTransaction{ID: primitive.NewObjectID(), Type: "sale", Reference: doc.DocumentNumber, Quantity: qty, UnitCost: stock.AverageCost, Notes: "Sales approval", CreatedAt: time.Now().UTC()}
 		transactions := append(stock.Transactions, transaction)
 		if err := s.inventoryRepo.Update(ctx, stock.ID, bson.M{"quantityOnHand": newQty, "availableQuantity": newAvailable, "transactions": transactions}); err != nil {
 			return err
@@ -355,16 +489,43 @@ func (s *Service) deductInventory(ctx context.Context, doc *salesmodel.SalesDocu
 	return nil
 }
 
-func (s *Service) updateProductCurrentStock(ctx context.Context, doc *salesmodel.SalesDocument) error {
+func (s *Service) updateProductCurrentStock(ctx context.Context, doc *salesmodel.SalesDocument, reverse bool) error {
 	for _, item := range doc.Items {
 		if s.productRepo == nil {
 			continue
 		}
-		product, err := s.productRepo.FindByID(ctx, item.ProductID)
+		adjuster, ok := s.productRepo.(interface {
+			AdjustCurrentStock(context.Context, primitive.ObjectID, int64) error
+		})
+		if !ok {
+			return fmt.Errorf("product repository does not support atomic stock adjustments")
+		}
+		delta := -item.Quantity
+		if reverse {
+			delta = item.Quantity
+		}
+		if err := adjuster.AdjustCurrentStock(ctx, item.ProductID, delta); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *Service) restoreInventory(ctx context.Context, doc *salesmodel.SalesDocument) error {
+	if s.inventoryRepo == nil {
+		return nil
+	}
+	expected := aggregateSalesQuantities(doc.Items)
+	for key, qty := range expected {
+		stock, err := s.inventoryRepo.FindByProductAndWarehouse(ctx, key.productID, key.warehouseID)
 		if err != nil {
 			return err
 		}
-		if err := s.productRepo.Update(ctx, item.ProductID, bson.M{"currentStock": product.CurrentStock - item.Quantity}); err != nil {
+		newQty := stock.QuantityOnHand + qty
+		newAvailable := s.availableQuantity(stock) + qty
+		transaction := inventorymodel.InventoryTransaction{ID: primitive.NewObjectID(), Type: "sales_return", Reference: doc.DocumentNumber, Quantity: qty, UnitCost: stock.AverageCost, Notes: "Sales return approval", CreatedAt: time.Now().UTC()}
+		transactions := append(stock.Transactions, transaction)
+		if err := s.inventoryRepo.Update(ctx, stock.ID, bson.M{"quantityOnHand": newQty, "availableQuantity": newAvailable, "transactions": transactions}); err != nil {
 			return err
 		}
 	}
@@ -375,157 +536,94 @@ func (s *Service) saveAuditLog(ctx context.Context, auditCtx AuditContext, doc *
 	if s.audit == nil || auditCtx.ActorID.IsZero() {
 		return nil
 	}
-	s.record(ctx, auditCtx, "Sales.Document.Approved", doc.ID.Hex(), bson.M{"status": string(salesmodel.StatusDraft)}, bson.M{"status": string(salesmodel.StatusApproved), "documentNumber": doc.DocumentNumber})
-	return nil
+	actorID := auditCtx.ActorID
+	return s.audit.Record(ctx, &actorID, "Sales.Document.Approved", "SalesDocument", doc.ID.Hex(), auditCtx.IP, auditCtx.UserAgent, bson.M{"status": string(salesmodel.StatusDraft)}, bson.M{"status": string(salesmodel.StatusApproved), "documentNumber": doc.DocumentNumber})
 }
 
-func (s *Service) validateWorkflow(ctx context.Context, doc *salesmodel.SalesDocument) error {
-	if s.customerRepo != nil {
-		customer, err := s.customerRepo.FindByID(ctx, doc.CustomerID)
-		if err != nil {
-			return err
-		}
-		if customer.Status != "active" {
-			return errors.ErrInvalidRequest
-		}
-		if customer.CreditLimit > 0 && customer.CurrentBalance+doc.TotalAmount > customer.CreditLimit {
-			return errors.ErrInvalidRequest
-		}
-	}
-	for _, item := range doc.Items {
-		if s.productRepo != nil {
-			product, err := s.productRepo.FindByID(ctx, item.ProductID)
+func (s *Service) reverseReturn(ctx context.Context, doc *salesmodel.SalesDocument) error {
+	if s.inventoryRepo != nil {
+		expected := aggregateSalesQuantities(doc.Items)
+		for key, qty := range expected {
+			stock, err := s.inventoryRepo.FindByProductAndWarehouse(ctx, key.productID, key.warehouseID)
 			if err != nil {
 				return err
 			}
-			if product.Status != "active" {
-				return errors.ErrInvalidRequest
+			newQty := stock.QuantityOnHand - qty
+			newAvailable := s.availableQuantity(stock) - qty
+			if newQty < 0 || newAvailable < 0 {
+				return errors.ErrConflict
 			}
-		}
-		if s.warehouseRepo != nil {
-			warehouse, err := s.warehouseRepo.FindByID(ctx, item.WarehouseID)
-			if err != nil {
+			transaction := inventorymodel.InventoryTransaction{ID: primitive.NewObjectID(), Type: "sales_return_reversal", Reference: doc.DocumentNumber, Quantity: qty, UnitCost: stock.AverageCost, Notes: "Sales return reversal", CreatedAt: time.Now().UTC()}
+			transactions := append(stock.Transactions, transaction)
+			if err := s.inventoryRepo.Update(ctx, stock.ID, bson.M{"quantityOnHand": newQty, "availableQuantity": newAvailable, "transactions": transactions}); err != nil {
 				return err
 			}
-			if warehouse.Status != "active" {
-				return errors.ErrInvalidRequest
-			}
-		}
-		if s.inventoryRepo != nil {
-			stock, err := s.inventoryRepo.FindByProductAndWarehouse(ctx, item.ProductID, item.WarehouseID)
-			if err != nil {
-				if err == mongo.ErrNoDocuments {
-					return errors.ErrInvalidRequest
+			if s.productRepo != nil {
+				adjuster, ok := s.productRepo.(interface {
+					AdjustCurrentStock(context.Context, primitive.ObjectID, int64) error
+				})
+				if !ok {
+					return fmt.Errorf("product repository does not support atomic stock adjustments")
 				}
-				return err
-			}
-			if s.availableQuantity(stock) < item.Quantity {
-				return errors.ErrInvalidRequest
-			}
-		}
-	}
-	return nil
-}
-
-func (s *Service) reserveInventory(ctx context.Context, doc *salesmodel.SalesDocument) error {
-	for _, item := range doc.Items {
-		stock, err := s.inventoryRepo.FindByProductAndWarehouse(ctx, item.ProductID, item.WarehouseID)
-		if err != nil {
-			return err
-		}
-		if s.availableQuantity(stock) < item.Quantity {
-			return errors.ErrInvalidRequest
-		}
-		newReserved := stock.ReservedQuantity + item.Quantity
-		newAvailable := stock.QuantityOnHand - newReserved
-		if stock.AvailableQuantity > 0 {
-			newAvailable = stock.AvailableQuantity - item.Quantity
-		}
-		expires := time.Now().UTC().Add(24 * time.Hour)
-		transaction := inventorymodel.InventoryTransaction{ID: primitive.NewObjectID(), Type: "reservation", Reference: doc.DocumentNumber, Quantity: item.Quantity, UnitCost: stock.AverageCost, Notes: "Sales reservation", ReservedBy: doc.DocumentNumber, ExpiresAt: &expires, CreatedAt: time.Now().UTC()}
-		transactions := append(stock.Transactions, transaction)
-		if err := s.inventoryRepo.Update(ctx, stock.ID, bson.M{"reservedQuantity": newReserved, "availableQuantity": newAvailable, "transactions": transactions}); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func (s *Service) consumeInventory(ctx context.Context, doc *salesmodel.SalesDocument) error {
-	for _, item := range doc.Items {
-		stock, err := s.inventoryRepo.FindByProductAndWarehouse(ctx, item.ProductID, item.WarehouseID)
-		if err != nil {
-			return err
-		}
-		if stock.QuantityOnHand < item.Quantity {
-			return errors.ErrInvalidRequest
-		}
-		newQty := stock.QuantityOnHand - item.Quantity
-		newReserved := stock.ReservedQuantity - item.Quantity
-		if newReserved < 0 {
-			newReserved = 0
-		}
-		newAvailable := newQty - newReserved
-		if stock.AvailableQuantity > 0 {
-			newAvailable = newQty - newReserved
-		}
-		transaction := inventorymodel.InventoryTransaction{ID: primitive.NewObjectID(), Type: "sale", Reference: doc.DocumentNumber, Quantity: item.Quantity, UnitCost: stock.AverageCost, Notes: "Sales invoice", CreatedAt: time.Now().UTC()}
-		transactions := append(stock.Transactions, transaction)
-		if err := s.inventoryRepo.Update(ctx, stock.ID, bson.M{"quantityOnHand": newQty, "reservedQuantity": newReserved, "availableQuantity": newAvailable, "transactions": transactions}); err != nil {
-			return err
-		}
-		if s.productRepo != nil {
-			product, err := s.productRepo.FindByID(ctx, item.ProductID)
-			if err != nil {
-				return err
-			}
-			if err := s.productRepo.Update(ctx, item.ProductID, bson.M{"currentStock": product.CurrentStock - item.Quantity}); err != nil {
-				return err
+				if err := adjuster.AdjustCurrentStock(ctx, key.productID, -qty); err != nil {
+					return err
+				}
 			}
 		}
 	}
-	return nil
-}
-
-func (s *Service) releaseReservation(ctx context.Context, doc *salesmodel.SalesDocument) error {
-	for _, item := range doc.Items {
-		stock, err := s.inventoryRepo.FindByProductAndWarehouse(ctx, item.ProductID, item.WarehouseID)
-		if err != nil {
-			return err
-		}
-		newReserved := stock.ReservedQuantity - item.Quantity
-		if newReserved < 0 {
-			newReserved = 0
-		}
-		newAvailable := stock.QuantityOnHand - newReserved
-		// append a release transaction for audit
-		releaseTxn := inventorymodel.InventoryTransaction{ID: primitive.NewObjectID(), Type: "reservation_release", Reference: doc.DocumentNumber, Quantity: item.Quantity, Notes: "Reservation released", ReservedBy: doc.DocumentNumber, CreatedAt: time.Now().UTC()}
-		transactions := append(stock.Transactions, releaseTxn)
-		if err := s.inventoryRepo.Update(ctx, stock.ID, bson.M{"reservedQuantity": newReserved, "availableQuantity": newAvailable, "transactions": transactions}); err != nil {
-			return err
-		}
+	if err := s.updateCustomerBalance(ctx, doc, false); err != nil {
+		return err
 	}
-	return nil
+	return s.createReturnReversalAccountingEntry(ctx, doc)
 }
 
 func (s *Service) reverseInvoice(ctx context.Context, doc *salesmodel.SalesDocument) error {
-	for _, item := range doc.Items {
-		stock, err := s.inventoryRepo.FindByProductAndWarehouse(ctx, item.ProductID, item.WarehouseID)
+	if _, err := s.postedCostTotal(ctx, doc); err != nil {
+		return err
+	}
+	expected := aggregateSalesQuantities(doc.Items)
+	for key, qty := range expected {
+		stock, err := s.inventoryRepo.FindByProductAndWarehouse(ctx, key.productID, key.warehouseID)
 		if err != nil {
 			return err
 		}
-		newQty := stock.QuantityOnHand + item.Quantity
-		newReserved := stock.ReservedQuantity
-		if newReserved > item.Quantity {
-			newReserved -= item.Quantity
-		} else {
-			newReserved = 0
+		postedQuantity := int64(0)
+		for _, movement := range stock.Transactions {
+			if movement.Type == "sale" && movement.Reference == doc.DocumentNumber {
+				if movement.Quantity <= 0 || movement.UnitCost < 0 || !finite(movement.UnitCost) {
+					return errors.ErrConflict
+				}
+				postedQuantity += movement.Quantity
+			}
 		}
-		newAvailable := newQty - newReserved
-		reversalTxn := inventorymodel.InventoryTransaction{ID: primitive.NewObjectID(), Type: "sale_reversal", Reference: doc.DocumentNumber, Quantity: item.Quantity, UnitCost: stock.AverageCost, Notes: "Sales invoice reversal", CreatedAt: time.Now().UTC()}
+		if postedQuantity != qty {
+			return errors.ErrConflict
+		}
+		newQty := stock.QuantityOnHand + qty
+		newAvailable := s.availableQuantity(stock) + qty
+		if newQty < 0 || newAvailable < 0 {
+			return errors.ErrConflict
+		}
+		reversalTxn := inventorymodel.InventoryTransaction{ID: primitive.NewObjectID(), Type: "sale_reversal", Reference: doc.DocumentNumber, Quantity: qty, UnitCost: stock.AverageCost, Notes: "Sales invoice reversal", CreatedAt: time.Now().UTC()}
 		transactions := append(stock.Transactions, reversalTxn)
-		if err := s.inventoryRepo.Update(ctx, stock.ID, bson.M{"quantityOnHand": newQty, "reservedQuantity": newReserved, "availableQuantity": newAvailable, "transactions": transactions}); err != nil {
+		if err := s.inventoryRepo.Update(ctx, stock.ID, bson.M{"quantityOnHand": newQty, "availableQuantity": newAvailable, "reservedQuantity": stock.ReservedQuantity, "transactions": transactions}); err != nil {
 			return err
+		}
+		for _, item := range doc.Items {
+			if item.ProductID == key.productID && item.WarehouseID == key.warehouseID {
+				if s.productRepo != nil {
+					adjuster, ok := s.productRepo.(interface {
+						AdjustCurrentStock(context.Context, primitive.ObjectID, int64) error
+					})
+					if !ok {
+						return fmt.Errorf("product repository does not support atomic stock adjustments")
+					}
+					if err := adjuster.AdjustCurrentStock(ctx, item.ProductID, item.Quantity); err != nil {
+						return err
+					}
+				}
+				break
+			}
 		}
 	}
 	if err := s.updateCustomerBalance(ctx, doc, true); err != nil {
@@ -534,35 +632,77 @@ func (s *Service) reverseInvoice(ctx context.Context, doc *salesmodel.SalesDocum
 	return s.createReversalAccountingEntry(ctx, doc)
 }
 
+func (s *Service) postedCostTotal(ctx context.Context, doc *salesmodel.SalesDocument) (float64, error) {
+	expected := aggregateSalesQuantities(doc.Items)
+	total := 0.0
+	for key, quantity := range expected {
+		stock, err := s.inventoryRepo.FindByProductAndWarehouse(ctx, key.productID, key.warehouseID)
+		if err != nil {
+			return 0, err
+		}
+		var postedQuantity int64
+		for _, movement := range stock.Transactions {
+			if movement.Type == "sale" && movement.Reference == doc.DocumentNumber {
+				postedQuantity += movement.Quantity
+				total += float64(movement.Quantity) * movement.UnitCost
+			}
+		}
+		if postedQuantity != quantity {
+			return 0, errors.ErrConflict
+		}
+	}
+	return total, nil
+}
+
 func (s *Service) availableQuantity(stock *inventorymodel.InventoryItem) int64 {
 	if stock == nil {
 		return 0
 	}
-	if stock.AvailableQuantity > 0 {
+	if stock.AvailableQuantity >= 0 && stock.AvailableQuantity <= stock.QuantityOnHand {
 		return stock.AvailableQuantity
 	}
 	return stock.QuantityOnHand - stock.ReservedQuantity
+}
+
+func validRate(rate float64) bool {
+	return finite(rate) && rate >= 0 && rate <= 100
+}
+
+func aggregateSalesQuantities(items []salesmodel.SalesItem) map[productWarehouseKey]int64 {
+	result := make(map[productWarehouseKey]int64)
+	for _, item := range items {
+		key := productWarehouseKey{productID: item.ProductID, warehouseID: item.WarehouseID}
+		result[key] += item.Quantity
+	}
+	return result
+}
+
+type productWarehouseKey struct {
+	productID   primitive.ObjectID
+	warehouseID primitive.ObjectID
 }
 
 func (s *Service) updateCustomerBalance(ctx context.Context, doc *salesmodel.SalesDocument, reverse bool) error {
 	if s.customerRepo == nil {
 		return nil
 	}
-	customer, err := s.customerRepo.FindByID(ctx, doc.CustomerID)
-	if err != nil {
-		return err
-	}
-	newBalance := customer.CurrentBalance + doc.TotalAmount
+	delta := doc.TotalAmount
 	if reverse {
-		newBalance = customer.CurrentBalance - doc.TotalAmount
+		delta = -delta
 	}
-	if err := s.customerRepo.Update(ctx, doc.CustomerID, bson.M{"currentBalance": newBalance}); err != nil {
+	adjuster, ok := s.customerRepo.(interface {
+		AdjustBalance(context.Context, primitive.ObjectID, float64) error
+	})
+	if !ok {
+		return fmt.Errorf("customer repository does not support atomic balance adjustments")
+	}
+	if err := adjuster.AdjustBalance(ctx, doc.CustomerID, delta); err != nil {
 		return err
 	}
 	return nil
 }
 
-func (s *Service) nextDocumentNumber(ctx context.Context, docType string) string {
+func (s *Service) nextDocumentNumber(ctx context.Context, docType string) (string, error) {
 	prefix := "INV"
 	switch docType {
 	case string(salesmodel.DocumentTypeQuotation):
@@ -574,11 +714,15 @@ func (s *Service) nextDocumentNumber(ctx context.Context, docType string) string
 	case string(salesmodel.DocumentTypeReturn):
 		prefix = "RET"
 	}
-	docs, _, err := s.repo.List(ctx, query.Params{Filters: map[string]string{"docType": docType}})
+	docs, _, err := s.repo.List(ctx, query.Params{
+		Filters:   map[string]string{"docType": docType},
+		SortBy:    "createdAt",
+		SortOrder: -1,
+	})
 	if err != nil {
-		return fmt.Sprintf("%s-%d", prefix, time.Now().UTC().Unix())
+		return "", err
 	}
-	return fmt.Sprintf("%s-%s-%03d", prefix, time.Now().UTC().Format("20060102"), len(docs)+1)
+	return fmt.Sprintf("%s-%s-%03d", prefix, time.Now().UTC().Format("20060102"), len(docs)+1), nil
 }
 
 func (s *Service) subtotal(items []salesmodel.SalesItem) float64 {
@@ -591,7 +735,95 @@ func (s *Service) subtotal(items []salesmodel.SalesItem) float64 {
 func (s *Service) discountAmount(subtotal, rate float64) float64 { return subtotal * rate / 100 }
 func (s *Service) taxAmount(subtotal, rate float64) float64      { return subtotal * rate / 100 }
 
+func finite(value float64) bool {
+	return !math.IsNaN(value) && !math.IsInf(value, 0)
+}
+
 func (s *Service) createAccountingEntry(ctx context.Context, doc *salesmodel.SalesDocument) error {
+	if s.accountsRepo == nil {
+		return nil
+	}
+	if doc.DocType == string(salesmodel.DocumentTypeReturn) {
+		return s.createReturnAccountingEntry(ctx, doc)
+	}
+	arAccount, err := s.ensureAccount(ctx, "AR", "Accounts Receivable", "asset")
+	if err != nil {
+		return err
+	}
+	revenueAccount, err := s.ensureAccount(ctx, "REV", "Sales Revenue", "income")
+	if err != nil {
+		return err
+	}
+	cogsAccount, err := s.ensureAccount(ctx, "COGS", "Cost of Goods Sold", "expense")
+	if err != nil {
+		return err
+	}
+	inventoryAccount, err := s.ensureAccount(ctx, "INV", "Inventory", "asset")
+	if err != nil {
+		return err
+	}
+	entry := &accountsmodel.JournalEntry{EntryDate: time.Now().UTC(), Reference: doc.DocumentNumber, SourceDocumentID: &doc.ID, EntryType: "sales_posting", Notes: "Sales approval posting", Status: "posted", Lines: []accountsmodel.JournalEntryLine{{AccountID: arAccount, Debit: doc.TotalAmount, Narration: "Invoice receivable"}, {AccountID: revenueAccount, Credit: doc.TotalAmount, Narration: "Revenue recognition"}}}
+	costTotal, err := s.postedCostTotal(ctx, doc)
+	if err != nil {
+		return err
+	}
+	if costTotal > 0 {
+		entry.Lines = append(entry.Lines, accountsmodel.JournalEntryLine{AccountID: cogsAccount, Debit: costTotal, Narration: "Cost of goods sold"}, accountsmodel.JournalEntryLine{AccountID: inventoryAccount, Credit: costTotal, Narration: "Inventory reduction"})
+	}
+	if err := s.accountsRepo.CreateJournalEntry(ctx, entry); err != nil {
+		return err
+	}
+	for _, line := range entry.Lines {
+		if err := s.accountsRepo.AdjustAccountBalance(ctx, line.AccountID, line.Debit-line.Credit); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *Service) createReturnAccountingEntry(ctx context.Context, doc *salesmodel.SalesDocument) error {
+	arAccount, err := s.ensureAccount(ctx, "AR", "Accounts Receivable", "asset")
+	if err != nil {
+		return err
+	}
+	revenueAccount, err := s.ensureAccount(ctx, "REV", "Sales Revenue", "income")
+	if err != nil {
+		return err
+	}
+	cogsAccount, err := s.ensureAccount(ctx, "COGS", "Cost of Goods Sold", "expense")
+	if err != nil {
+		return err
+	}
+	inventoryAccount, err := s.ensureAccount(ctx, "INV", "Inventory", "asset")
+	if err != nil {
+		return err
+	}
+	costTotal := 0.0
+	for _, item := range doc.Items {
+		if s.inventoryRepo == nil {
+			continue
+		}
+		stock, err := s.inventoryRepo.FindByProductAndWarehouse(ctx, item.ProductID, item.WarehouseID)
+		if err == nil && stock != nil {
+			costTotal += float64(item.Quantity) * stock.AverageCost
+		}
+	}
+	entry := &accountsmodel.JournalEntry{EntryDate: time.Now().UTC(), Reference: doc.DocumentNumber, SourceDocumentID: &doc.ID, EntryType: "sales_return_posting", Notes: "Sales return posting", Status: "posted", Lines: []accountsmodel.JournalEntryLine{{AccountID: arAccount, Credit: doc.TotalAmount, Narration: "Reduce receivable for return"}, {AccountID: revenueAccount, Debit: doc.TotalAmount, Narration: "Reverse sales revenue"}}}
+	if costTotal > 0 {
+		entry.Lines = append(entry.Lines, accountsmodel.JournalEntryLine{AccountID: cogsAccount, Credit: costTotal, Narration: "Reverse cost of goods sold"}, accountsmodel.JournalEntryLine{AccountID: inventoryAccount, Debit: costTotal, Narration: "Restore inventory"})
+	}
+	if err := s.accountsRepo.CreateJournalEntry(ctx, entry); err != nil {
+		return err
+	}
+	for _, line := range entry.Lines {
+		if err := s.accountsRepo.AdjustAccountBalance(ctx, line.AccountID, line.Debit-line.Credit); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *Service) createReturnReversalAccountingEntry(ctx context.Context, doc *salesmodel.SalesDocument) error {
 	if s.accountsRepo == nil {
 		return nil
 	}
@@ -611,35 +843,25 @@ func (s *Service) createAccountingEntry(ctx context.Context, doc *salesmodel.Sal
 	if err != nil {
 		return err
 	}
-	entry := &accountsmodel.JournalEntry{EntryDate: time.Now().UTC(), Reference: doc.DocumentNumber, Notes: "Sales invoice posting", Status: "posted", Lines: []accountsmodel.JournalEntryLine{{AccountID: arAccount, Debit: doc.TotalAmount, Narration: "Invoice receivable"}, {AccountID: revenueAccount, Credit: doc.TotalAmount, Narration: "Revenue recognition"}}}
 	costTotal := 0.0
 	for _, item := range doc.Items {
+		if s.inventoryRepo == nil {
+			continue
+		}
 		stock, err := s.inventoryRepo.FindByProductAndWarehouse(ctx, item.ProductID, item.WarehouseID)
-		if err == nil && stock.AverageCost > 0 {
+		if err == nil && stock != nil {
 			costTotal += float64(item.Quantity) * stock.AverageCost
 		}
 	}
+	entry := &accountsmodel.JournalEntry{EntryDate: time.Now().UTC(), Reference: doc.DocumentNumber, SourceDocumentID: &doc.ID, EntryType: "sales_return_reversal", Notes: "Sales return reversal", Status: "posted", Lines: []accountsmodel.JournalEntryLine{{AccountID: arAccount, Debit: doc.TotalAmount, Narration: "Restore receivable"}, {AccountID: revenueAccount, Credit: doc.TotalAmount, Narration: "Restore sales revenue"}}}
 	if costTotal > 0 {
-		entry.Lines = append(entry.Lines, accountsmodel.JournalEntryLine{AccountID: cogsAccount, Debit: costTotal, Narration: "Cost of goods sold"}, accountsmodel.JournalEntryLine{AccountID: inventoryAccount, Credit: costTotal, Narration: "Inventory reduction"})
+		entry.Lines = append(entry.Lines, accountsmodel.JournalEntryLine{AccountID: cogsAccount, Debit: costTotal, Narration: "Reverse original return expense"}, accountsmodel.JournalEntryLine{AccountID: inventoryAccount, Credit: costTotal, Narration: "Remove returned inventory from stock"})
 	}
 	if err := s.accountsRepo.CreateJournalEntry(ctx, entry); err != nil {
 		return err
 	}
 	for _, line := range entry.Lines {
-		account, err := s.accountsRepo.FindAccountByID(ctx, line.AccountID)
-		if err != nil {
-			continue
-		}
-		if account == nil {
-			continue
-		}
-		balance := account.Balance
-		if line.Debit > 0 {
-			balance += line.Debit
-		} else if line.Credit > 0 {
-			balance -= line.Credit
-		}
-		if err := s.accountsRepo.UpdateAccount(ctx, account.ID, bson.M{"balance": balance}); err != nil {
+		if err := s.accountsRepo.AdjustAccountBalance(ctx, line.AccountID, line.Debit-line.Credit); err != nil {
 			return err
 		}
 	}
@@ -666,13 +888,10 @@ func (s *Service) createReversalAccountingEntry(ctx context.Context, doc *salesm
 	if err != nil {
 		return err
 	}
-	entry := &accountsmodel.JournalEntry{EntryDate: time.Now().UTC(), Reference: doc.DocumentNumber, Notes: "Sales invoice reversal", Status: "posted", Lines: []accountsmodel.JournalEntryLine{{AccountID: arAccount, Credit: doc.TotalAmount, Narration: "Reverse receivable"}, {AccountID: revenueAccount, Debit: doc.TotalAmount, Narration: "Reverse revenue"}}}
-	costTotal := 0.0
-	for _, item := range doc.Items {
-		stock, err := s.inventoryRepo.FindByProductAndWarehouse(ctx, item.ProductID, item.WarehouseID)
-		if err == nil && stock.AverageCost > 0 {
-			costTotal += float64(item.Quantity) * stock.AverageCost
-		}
+	entry := &accountsmodel.JournalEntry{EntryDate: time.Now().UTC(), Reference: doc.DocumentNumber, SourceDocumentID: &doc.ID, EntryType: "sales_reversal", Notes: "Sales approval reversal", Status: "posted", Lines: []accountsmodel.JournalEntryLine{{AccountID: arAccount, Credit: doc.TotalAmount, Narration: "Reverse receivable"}, {AccountID: revenueAccount, Debit: doc.TotalAmount, Narration: "Reverse revenue"}}}
+	costTotal, err := s.postedCostTotal(ctx, doc)
+	if err != nil {
+		return err
 	}
 	if costTotal > 0 {
 		entry.Lines = append(entry.Lines, accountsmodel.JournalEntryLine{AccountID: cogsAccount, Credit: costTotal, Narration: "Reverse cost of sales"}, accountsmodel.JournalEntryLine{AccountID: inventoryAccount, Debit: costTotal, Narration: "Restore inventory"})
@@ -681,17 +900,7 @@ func (s *Service) createReversalAccountingEntry(ctx context.Context, doc *salesm
 		return err
 	}
 	for _, line := range entry.Lines {
-		account, err := s.accountsRepo.FindAccountByID(ctx, line.AccountID)
-		if err != nil || account == nil {
-			continue
-		}
-		balance := account.Balance
-		if line.Debit > 0 {
-			balance += line.Debit
-		} else if line.Credit > 0 {
-			balance -= line.Credit
-		}
-		if err := s.accountsRepo.UpdateAccount(ctx, account.ID, bson.M{"balance": balance}); err != nil {
+		if err := s.accountsRepo.AdjustAccountBalance(ctx, line.AccountID, line.Debit-line.Credit); err != nil {
 			return err
 		}
 	}
@@ -702,6 +911,7 @@ func (s *Service) ensureAccount(ctx context.Context, code, name, accountType str
 	accounts, _, err := s.accountsRepo.ListAccounts(ctx,
 		query.Params{
 			Search:    code,
+			Limit:     100,
 			SortBy:    "createdAt",
 			SortOrder: -1})
 	if err != nil {
@@ -739,4 +949,47 @@ func (s *Service) record(ctx context.Context, auditCtx AuditContext, action, ent
 	}
 	actorID := auditCtx.ActorID
 	s.audit.Record(ctx, &actorID, action, "SalesDocument", entityID, auditCtx.IP, auditCtx.UserAgent, oldValue, newValue)
+}
+
+func (s *Service) recordRequired(ctx context.Context, auditCtx AuditContext, action, entityID string, oldValue, newValue bson.M) error {
+	if s.audit == nil || auditCtx.ActorID.IsZero() {
+		return nil
+	}
+	actorID := auditCtx.ActorID
+	return s.audit.Record(ctx, &actorID, action, "SalesDocument", entityID, auditCtx.IP, auditCtx.UserAgent, oldValue, newValue)
+}
+
+func (s *Service) withTransaction(ctx context.Context, fn func(context.Context) error) error {
+	if s.client == nil {
+		return fmt.Errorf("MongoDB client is required for sales transactions")
+	}
+	session, err := s.client.StartSession()
+	if err != nil {
+		return err
+	}
+	defer session.EndSession(ctx)
+	_, err = session.WithTransaction(ctx, func(sc mongo.SessionContext) (any, error) {
+		return nil, fn(sc)
+	})
+	return err
+}
+
+func (s *Service) updateStatus(ctx context.Context, id primitive.ObjectID, expected string, patch bson.M) error {
+	updater, ok := s.repo.(interface {
+		UpdateStatus(context.Context, primitive.ObjectID, string, bson.M) error
+	})
+	if !ok {
+		return fmt.Errorf("sales repository does not support conditional status transitions")
+	}
+	return updater.UpdateStatus(ctx, id, expected, patch)
+}
+
+func (s *Service) softDeleteIfStatus(ctx context.Context, id primitive.ObjectID, expected string) error {
+	deleter, ok := s.repo.(interface {
+		SoftDeleteIfStatus(context.Context, primitive.ObjectID, string) error
+	})
+	if !ok {
+		return fmt.Errorf("sales repository does not support conditional deletion")
+	}
+	return deleter.SoftDeleteIfStatus(ctx, id, expected)
 }

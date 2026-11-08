@@ -85,6 +85,42 @@ func (h *Handler) Delete(c *gin.Context) {
 	response.OK(c, "inventory item deleted", nil)
 }
 
+func (h *Handler) AdjustStock(c *gin.Context) {
+	var req dto.AdjustStockRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		response.Error(c, http.StatusBadRequest, "validation failed", validator.Friendly(err)...)
+		return
+	}
+	item, err := h.service.AdjustStock(
+		c.Request.Context(), req.ProductID, req.WarehouseID, req.Delta, req.Reason,
+		service.AuditContext{ActorID: actorIDFromContext(c), IP: c.ClientIP(), UserAgent: c.Request.UserAgent()},
+		c.GetHeader("Idempotency-Key"),
+	)
+	if err != nil {
+		respondError(c, err)
+		return
+	}
+	response.OK(c, "inventory stock adjusted", item)
+}
+
+func (h *Handler) TransferStock(c *gin.Context) {
+	var req dto.TransferStockRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		response.Error(c, http.StatusBadRequest, "validation failed", validator.Friendly(err)...)
+		return
+	}
+	if err := h.service.TransferStock(
+		c.Request.Context(), req.ProductID, req.FromWarehouseID, req.ToWarehouseID,
+		req.Quantity, req.Reason,
+		service.AuditContext{ActorID: actorIDFromContext(c), IP: c.ClientIP(), UserAgent: c.Request.UserAgent()},
+		c.GetHeader("Idempotency-Key"),
+	); err != nil {
+		respondError(c, err)
+		return
+	}
+	response.OK(c, "inventory stock transferred", nil)
+}
+
 func parseID(c *gin.Context) (primitive.ObjectID, bool) {
 	id, err := primitive.ObjectIDFromHex(c.Param("id"))
 	if err != nil {
@@ -110,7 +146,7 @@ func respondError(c *gin.Context, err error) {
 	case errors.Is(err, apperrors.ErrNotFound):
 		response.Error(c, http.StatusNotFound, "resource not found")
 	case errors.Is(err, apperrors.ErrConflict):
-		response.Error(c, http.StatusConflict, "resource already exists")
+		response.Error(c, http.StatusConflict, "inventory state conflict")
 	case errors.Is(err, apperrors.ErrInvalidRequest):
 		response.Error(c, http.StatusBadRequest, "invalid request")
 	default:

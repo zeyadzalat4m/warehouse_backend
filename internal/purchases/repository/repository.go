@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/manufacturing-erp/backend/internal/purchases/model"
+	apperrors "github.com/manufacturing-erp/backend/pkg/errors"
 	"github.com/manufacturing-erp/backend/pkg/query"
 	"go.mongodb.org/mongo-driver/bson"
 	"go.mongodb.org/mongo-driver/bson/primitive"
@@ -22,7 +23,9 @@ type Repository interface {
 
 type MongoRepository struct{ collection *mongo.Collection }
 
-func NewMongoRepository(db *mongo.Database) *MongoRepository { return &MongoRepository{collection: db.Collection("purchase_documents")} }
+func NewMongoRepository(db *mongo.Database) *MongoRepository {
+	return &MongoRepository{collection: db.Collection("purchase_documents")}
+}
 
 func (r *MongoRepository) EnsureIndexes(ctx context.Context) error {
 	_, err := r.collection.Indexes().CreateMany(ctx, []mongo.IndexModel{
@@ -47,22 +50,36 @@ func (r *MongoRepository) Create(ctx context.Context, document *model.PurchaseDo
 func (r *MongoRepository) FindByID(ctx context.Context, id primitive.ObjectID) (*model.PurchaseDocument, error) {
 	var document model.PurchaseDocument
 	err := r.collection.FindOne(ctx, bson.M{"_id": id, "deletedAt": bson.M{"$exists": false}}).Decode(&document)
-	if err != nil { return nil, err }
+	if err != nil {
+		return nil, err
+	}
 	return &document, nil
 }
 
 func (r *MongoRepository) List(ctx context.Context, qp query.Params) ([]model.PurchaseDocument, int64, error) {
 	filter := bson.M{"deletedAt": bson.M{"$exists": false}}
-	if qp.Status != "" { filter["status"] = qp.Status }
-	if docType := qp.Filters["docType"]; docType != "" { filter["docType"] = docType }
-	if qp.Search != "" { filter["$or"] = []bson.M{{"documentNumber": bson.M{"$regex": qp.Search, "$options": "i"}}, {"notes": bson.M{"$regex": qp.Search, "$options": "i"}}} }
+	if qp.Status != "" {
+		filter["status"] = qp.Status
+	}
+	if docType := qp.Filters["docType"]; docType != "" {
+		filter["docType"] = docType
+	}
+	if qp.Search != "" {
+		filter["$or"] = []bson.M{{"documentNumber": bson.M{"$regex": qp.Search, "$options": "i"}}, {"notes": bson.M{"$regex": qp.Search, "$options": "i"}}}
+	}
 	total, err := r.collection.CountDocuments(ctx, filter)
-	if err != nil { return nil, 0, err }
+	if err != nil {
+		return nil, 0, err
+	}
 	cursor, err := r.collection.Find(ctx, filter, options.Find().SetSkip(qp.Skip()).SetLimit(qp.Limit).SetSort(bson.D{{Key: qp.SortBy, Value: qp.SortOrder}}))
-	if err != nil { return nil, 0, err }
+	if err != nil {
+		return nil, 0, err
+	}
 	defer cursor.Close(ctx)
 	var documents []model.PurchaseDocument
-	if err := cursor.All(ctx, &documents); err != nil { return nil, 0, err }
+	if err := cursor.All(ctx, &documents); err != nil {
+		return nil, 0, err
+	}
 	return documents, total, nil
 }
 
@@ -70,6 +87,34 @@ func (r *MongoRepository) Update(ctx context.Context, id primitive.ObjectID, pat
 	patch["updatedAt"] = time.Now().UTC()
 	_, err := r.collection.UpdateOne(ctx, bson.M{"_id": id, "deletedAt": bson.M{"$exists": false}}, bson.M{"$set": patch})
 	return err
+}
+
+func (r *MongoRepository) UpdateStatus(ctx context.Context, id primitive.ObjectID, expected string, patch bson.M) error {
+	patch["updatedAt"] = time.Now().UTC()
+	result, err := r.collection.UpdateOne(ctx, bson.M{
+		"_id": id, "status": expected, "deletedAt": bson.M{"$exists": false},
+	}, bson.M{"$set": patch})
+	if err != nil {
+		return err
+	}
+	if result.MatchedCount == 0 {
+		return apperrors.ErrConflict
+	}
+	return nil
+}
+
+func (r *MongoRepository) SoftDeleteIfStatus(ctx context.Context, id primitive.ObjectID, expected string) error {
+	now := time.Now().UTC()
+	result, err := r.collection.UpdateOne(ctx, bson.M{
+		"_id": id, "status": expected, "deletedAt": bson.M{"$exists": false},
+	}, bson.M{"$set": bson.M{"deletedAt": now, "updatedAt": now}})
+	if err != nil {
+		return err
+	}
+	if result.MatchedCount == 0 {
+		return apperrors.ErrConflict
+	}
+	return nil
 }
 
 func (r *MongoRepository) SoftDelete(ctx context.Context, id primitive.ObjectID) error {

@@ -15,6 +15,7 @@ var dedicatedRouteModules = map[string]struct{}{
 	"sales":         {},
 	"purchases":     {},
 	"accounts":      {},
+	"payments":      {},
 	"dashboard":     {},
 	"reports":       {},
 	"notifications": {},

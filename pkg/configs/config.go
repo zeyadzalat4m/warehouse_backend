@@ -1,6 +1,7 @@
 package configs
 
 import (
+	"fmt"
 	"log/slog"
 	"os"
 	"strconv"
@@ -29,7 +30,7 @@ type Config struct {
 func Load() (Config, error) {
 	_ = godotenv.Load()
 	cfg := Config{
-		AppEnv:                env("APP_ENV", "development"),
+		AppEnv:                strings.ToLower(env("APP_ENV", "development")),
 		AppName:               env("APP_NAME", "manufacturing-erp"),
 		HTTPPort:              env("HTTP_PORT", "8080"),
 		MongoURI:              env("MONGO_URI", "mongodb://localhost:27017"),
@@ -43,7 +44,36 @@ func Load() (Config, error) {
 		RequestBodyLimitBytes: int64(envInt("REQUEST_BODY_LIMIT_BYTES", 1048576)),
 		RateLimitPerMinute:    envInt("RATE_LIMIT_PER_MINUTE", 120),
 	}
+	if err := cfg.validate(); err != nil {
+		return Config{}, err
+	}
 	return cfg, nil
+}
+
+func (c Config) validate() error {
+	if c.AppEnv != "production" {
+		return nil
+	}
+
+	const minimumSecretLength = 32
+	secrets := []struct {
+		name  string
+		value string
+	}{
+		{name: "JWT_ACCESS_SECRET", value: c.JWTAccessSecret},
+		{name: "JWT_REFRESH_SECRET", value: c.JWTRefreshSecret},
+	}
+
+	for _, secret := range secrets {
+		if len([]byte(secret.value)) < minimumSecretLength ||
+			strings.HasPrefix(secret.value, "change-me-") {
+			return fmt.Errorf("%s must be configured with at least %d bytes in production", secret.name, minimumSecretLength)
+		}
+	}
+	if c.JWTAccessSecret == c.JWTRefreshSecret {
+		return fmt.Errorf("JWT_ACCESS_SECRET and JWT_REFRESH_SECRET must be different in production")
+	}
+	return nil
 }
 
 func (c Config) LogLevel() slog.Level {

@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/manufacturing-erp/backend/internal/products/model"
+	apperrors "github.com/manufacturing-erp/backend/pkg/errors"
 	"github.com/manufacturing-erp/backend/pkg/query"
 	"go.mongodb.org/mongo-driver/bson"
 	"go.mongodb.org/mongo-driver/bson/primitive"
@@ -17,6 +18,7 @@ type Repository interface {
 	FindByID(context.Context, primitive.ObjectID) (*model.Product, error)
 	List(context.Context, query.Params) ([]model.Product, int64, error)
 	Update(context.Context, primitive.ObjectID, bson.M) error
+	AdjustCurrentStock(context.Context, primitive.ObjectID, int64) error
 	SoftDelete(context.Context, primitive.ObjectID) error
 }
 
@@ -88,6 +90,24 @@ func (r *MongoRepository) Update(ctx context.Context, id primitive.ObjectID, pat
 	patch["updatedAt"] = time.Now().UTC()
 	_, err := r.collection.UpdateOne(ctx, bson.M{"_id": id, "deletedAt": bson.M{"$exists": false}}, bson.M{"$set": patch})
 	return err
+}
+
+func (r *MongoRepository) AdjustCurrentStock(ctx context.Context, id primitive.ObjectID, delta int64) error {
+	filter := bson.M{"_id": id, "deletedAt": bson.M{"$exists": false}}
+	if delta < 0 {
+		filter["currentStock"] = bson.M{"$gte": -delta}
+	}
+	result, err := r.collection.UpdateOne(ctx, filter, bson.M{
+		"$inc": bson.M{"currentStock": delta},
+		"$set": bson.M{"updatedAt": time.Now().UTC()},
+	})
+	if err != nil {
+		return err
+	}
+	if result.MatchedCount == 0 {
+		return apperrors.ErrNotFound
+	}
+	return nil
 }
 
 func (r *MongoRepository) SoftDelete(ctx context.Context, id primitive.ObjectID) error {

@@ -14,6 +14,7 @@ import (
 type Repository interface {
 	StoreRefreshToken(context.Context, model.RefreshToken) error
 	FindRefreshToken(context.Context, string) (*model.RefreshToken, error)
+	ConsumeRefreshToken(context.Context, string) (*model.RefreshToken, error)
 	RevokeRefreshToken(context.Context, string) error
 	RevokeUserTokens(context.Context, primitive.ObjectID) error
 }
@@ -43,6 +44,19 @@ func (r *MongoRepository) StoreRefreshToken(ctx context.Context, token model.Ref
 func (r *MongoRepository) FindRefreshToken(ctx context.Context, tokenHash string) (*model.RefreshToken, error) {
 	var token model.RefreshToken
 	err := r.refreshTokens.FindOne(ctx, bson.M{"tokenHash": tokenHash, "revokedAt": bson.M{"$exists": false}, "expiresAt": bson.M{"$gt": time.Now().UTC()}}).Decode(&token)
+	if err != nil {
+		return nil, err
+	}
+	return &token, nil
+}
+
+func (r *MongoRepository) ConsumeRefreshToken(ctx context.Context, tokenHash string) (*model.RefreshToken, error) {
+	var token model.RefreshToken
+	err := r.refreshTokens.FindOneAndUpdate(ctx, bson.M{
+		"tokenHash": tokenHash,
+		"revokedAt": bson.M{"$exists": false},
+		"expiresAt": bson.M{"$gt": time.Now().UTC()},
+	}, bson.M{"$set": bson.M{"revokedAt": time.Now().UTC()}}, options.FindOneAndUpdate().SetReturnDocument(options.Before)).Decode(&token)
 	if err != nil {
 		return nil, err
 	}

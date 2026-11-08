@@ -97,7 +97,7 @@ func respondError(c *gin.Context, err error) {
 	case errors.Is(err, apperrors.ErrNotFound):
 		response.Error(c, http.StatusNotFound, "purchase document not found")
 	case errors.Is(err, apperrors.ErrConflict):
-		response.Error(c, http.StatusConflict, "purchase document already exists")
+		response.Error(c, http.StatusConflict, "purchase document state conflict")
 	case errors.Is(err, apperrors.ErrInvalidRequest):
 		response.Error(c, http.StatusBadRequest, "invalid request")
 	default:

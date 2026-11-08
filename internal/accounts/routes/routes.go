@@ -2,11 +2,14 @@ package routes
 
 import (
 	"github.com/gin-gonic/gin"
-	authmiddleware "github.com/manufacturing-erp/backend/internal/auth/middleware"
 	"github.com/manufacturing-erp/backend/internal/accounts/handler"
+	authmiddleware "github.com/manufacturing-erp/backend/internal/auth/middleware"
 )
 
 func Register(group *gin.RouterGroup, h *handler.Handler) {
+	group.POST("/payments", authmiddleware.RequirePermission("Payments.Create"), h.CreatePayment)
+	group.POST("/payments/allocations", authmiddleware.RequirePermission("Payments.Create"), h.AllocatePayment)
+	group.GET("/payments/allocations/:documentType/:documentId", authmiddleware.RequirePermission("Payments.View"), h.ListPaymentAllocationsForDocument)
 	accounts := group.Group("/accounts")
 	accounts.GET("", authmiddleware.RequirePermission("Accounts.View"), h.ListAccounts)
 	accounts.POST("", authmiddleware.RequirePermission("Accounts.Create"), h.CreateAccount)

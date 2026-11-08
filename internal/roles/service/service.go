@@ -161,10 +161,10 @@ func DefaultRoles() []model.Role {
 		{Name: "Warehouse Manager", Permissions: filter(all, "Inventory.", "Warehouses.", "Dashboard.")},
 		{Name: "Accountant", Permissions: filter(all, "Accounts.", "Invoices.", "Payments.", "Reports.")},
 		{Name: "Sales Manager", Permissions: filter(all, "Sales.", "Customers.", "Invoices.", "Dashboard.", "Reports.")},
-		{Name: "Sales Employee", Permissions: []string{"Sales.Create", "Sales.View", "Customers.View", "Invoices.View"}},
-		{Name: "Purchasing Manager", Permissions: filter(all, "Purchase.", "Suppliers.", "Dashboard.", "Reports.")},
-		{Name: "Purchasing Employee", Permissions: []string{"Purchase.Create", "Purchase.View", "Suppliers.View"}},
-		{Name: "Cashier", Permissions: []string{"Payments.Create", "Payments.View", "Invoices.View"}},
+		{Name: "Sales Employee", Permissions: []string{"Sales.Create", "Sales.View", "Sales.SubmitForApproval", "Customers.View", "Invoices.View"}},
+		{Name: "Purchasing Manager", Permissions: filter(all, "Purchase.", "Suppliers.", "Products.", "Warehouses.", "Dashboard.", "Reports.")},
+		{Name: "Purchasing Employee", Permissions: []string{"Purchase.Create", "Purchase.View", "Suppliers.View", "Products.View", "Warehouses.View"}},
+		{Name: "Cashier", Permissions: []string{"Payments.Create", "Payments.View", "Purchase.View", "Suppliers.View", "Products.View", "Warehouses.View", "Invoices.View"}},
 		{Name: "Customer Service", Permissions: []string{"Customers.View", "Customers.Edit", "Sales.View"}},
 		{Name: "Auditor", Permissions: []string{"Audit.View", "Reports.View", "Dashboard.View"}},
 		{Name: "Read Only", Permissions: readOnly(all)},
@@ -180,7 +180,7 @@ func DefaultPermissions() []string {
 			out = append(out, module+"."+action)
 		}
 	}
-	return out
+	return append(out, "Sales.SubmitForApproval", "Sales.Approve")
 }
 
 func filter(values []string, prefixes ...string) []string {

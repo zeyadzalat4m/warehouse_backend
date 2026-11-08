@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	auditsvc "github.com/manufacturing-erp/backend/internal/audit/service"
@@ -15,6 +16,7 @@ import (
 	apperrors "github.com/manufacturing-erp/backend/pkg/errors"
 	"go.mongodb.org/mongo-driver/bson"
 	"go.mongodb.org/mongo-driver/bson/primitive"
+	"go.mongodb.org/mongo-driver/mongo"
 )
 
 type Service struct {
@@ -58,15 +60,23 @@ func (s *Service) Login(ctx context.Context, req authdto.LoginRequest, userAgent
 
 func (s *Service) Refresh(ctx context.Context, req authdto.RefreshRequest, userAgent, ip string) (*authdto.AuthResponse, error) {
 	hash := s.tokens.HashRefreshToken(req.RefreshToken)
-	stored, err := s.repo.FindRefreshToken(ctx, hash)
+	stored, err := s.repo.ConsumeRefreshToken(ctx, hash)
 	if err != nil {
-		return nil, apperrors.ErrUnauthorized
+		if errors.Is(err, mongo.ErrNoDocuments) {
+			return nil, apperrors.ErrUnauthorized
+		}
+		return nil, err
 	}
 	user, err := s.users.FindByID(ctx, stored.UserID)
 	if err != nil {
+		if errors.Is(err, apperrors.ErrNotFound) {
+			return nil, apperrors.ErrUnauthorized
+		}
 		return nil, err
 	}
-	_ = s.repo.RevokeRefreshToken(ctx, hash)
+	if user.Status != "active" {
+		return nil, apperrors.ErrUnauthorized
+	}
 	return s.issueTokens(ctx, user, req.DeviceID, userAgent, ip)
 }
 
@@ -82,7 +92,9 @@ func (s *Service) Logout(ctx context.Context, refreshToken string) error {
 }
 
 func (s *Service) LogoutAll(ctx context.Context, userID primitive.ObjectID) error {
-	if err := s.repo.RevokeUserTokens(ctx, userID); err != nil { return err }
+	if err := s.repo.RevokeUserTokens(ctx, userID); err != nil {
+		return err
+	}
 	s.recordAudit(ctx, userID, "LogoutAll", userID.Hex(), nil, bson.M{"scope": "all"})
 	return nil
 }
@@ -95,8 +107,8 @@ func (s *Service) ChangePassword(ctx context.Context, userID primitive.ObjectID,
 }
 
 func (s *Service) ForgotPassword(context.Context, authdto.ForgotPasswordRequest) error { return nil }
-func (s *Service) ResetPassword(context.Context, authdto.ResetPasswordRequest) error { return nil }
-func (s *Service) VerifyEmail(context.Context, authdto.VerifyEmailRequest) error { return nil }
+func (s *Service) ResetPassword(context.Context, authdto.ResetPasswordRequest) error   { return nil }
+func (s *Service) VerifyEmail(context.Context, authdto.VerifyEmailRequest) error       { return nil }
 
 func (s *Service) issueTokens(ctx context.Context, user *usersmodel.User, deviceID, userAgent, ip string) (*authdto.AuthResponse, error) {
 	roleNames, permissions, err := s.roles.ResolvePermissions(ctx, user.RoleIDs)

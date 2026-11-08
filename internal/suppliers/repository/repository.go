@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/manufacturing-erp/backend/internal/suppliers/model"
+	apperrors "github.com/manufacturing-erp/backend/pkg/errors"
 	"github.com/manufacturing-erp/backend/pkg/query"
 	"go.mongodb.org/mongo-driver/bson"
 	"go.mongodb.org/mongo-driver/bson/primitive"
@@ -106,6 +107,20 @@ func (r *MongoRepository) Update(ctx context.Context, id primitive.ObjectID, pat
 	patch["updatedAt"] = time.Now().UTC()
 	_, err := r.collection.UpdateOne(ctx, bson.M{"_id": id, "deletedAt": bson.M{"$exists": false}}, bson.M{"$set": patch})
 	return err
+}
+
+func (r *MongoRepository) AdjustOutstandingBalance(ctx context.Context, id primitive.ObjectID, delta float64) error {
+	result, err := r.collection.UpdateOne(ctx, bson.M{"_id": id, "deletedAt": bson.M{"$exists": false}}, bson.M{
+		"$inc": bson.M{"outstandingBalance": delta},
+		"$set": bson.M{"updatedAt": time.Now().UTC()},
+	})
+	if err != nil {
+		return err
+	}
+	if result.MatchedCount == 0 {
+		return apperrors.ErrNotFound
+	}
+	return nil
 }
 
 func (r *MongoRepository) SoftDelete(ctx context.Context, id primitive.ObjectID) error {
