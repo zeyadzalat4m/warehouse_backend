@@ -48,6 +48,13 @@ type CreatePaymentRequest struct {
 	Notes          string              `json:"notes,omitempty"`
 }
 
+type CustomerPaymentRequest struct {
+	Type   string  `json:"type" binding:"required,oneof=cash bank"`
+	Amount float64 `json:"amount" binding:"required,gt=0"`
+	Date   string  `json:"date" binding:"required"`
+	Notes  string  `json:"notes,omitempty" binding:"omitempty,max=2000"`
+}
+
 type AllocatePaymentRequest struct {
 	IdempotencyKey string             `json:"-"`
 	PaymentID      primitive.ObjectID `json:"paymentId" binding:"required"`

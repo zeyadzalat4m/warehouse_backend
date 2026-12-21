@@ -30,6 +30,7 @@ type UpdateSupplierRequest struct {
 	Address               *model.Address  `json:"address"`
 	Contacts              []model.Contact `json:"contacts" binding:"omitempty,dive"`
 	CreditLimit           *float64        `json:"creditLimit" binding:"omitempty,gte=0"`
+	OpeningBalance        *float64        `json:"openingBalance"`
 	Currency              string          `json:"currency" binding:"omitempty,len=3"`
 	PaymentTerms          string          `json:"paymentTerms" binding:"omitempty,max=120"`
 	PreferredLeadTimeDays *int            `json:"preferredLeadTimeDays" binding:"omitempty,gte=0,lte=365"`

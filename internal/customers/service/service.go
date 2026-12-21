@@ -79,6 +79,19 @@ func (s *Service) FindByID(ctx context.Context, id primitive.ObjectID) (*model.C
 	return customer, err
 }
 
+func (s *Service) ListTransactions(ctx context.Context, id primitive.ObjectID) ([]model.Transaction, error) {
+	if _, err := s.FindByID(ctx, id); err != nil {
+		return nil, err
+	}
+	reader, ok := s.repo.(interface {
+		ListTransactions(context.Context, primitive.ObjectID) ([]model.Transaction, error)
+	})
+	if !ok {
+		return nil, apperrors.ErrInvalidRequest
+	}
+	return reader.ListTransactions(ctx, id)
+}
+
 func (s *Service) List(ctx context.Context, qp query.Params) ([]model.Customer, int64, error) {
 	return s.repo.List(ctx, qp)
 }

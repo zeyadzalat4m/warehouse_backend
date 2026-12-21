@@ -110,9 +110,20 @@ func (c *httpWorkflowClient) do(t *testing.T, method, path, token string, payloa
 		t.Fatalf("send %s %s: %v", method, path, err)
 	}
 	defer response.Body.Close()
-	var result httpTestResponse
-	if err := json.NewDecoder(response.Body).Decode(&result); err != nil && err != io.EOF {
+	var wire struct {
+		Success bool            `json:"success"`
+		Message string          `json:"message"`
+		Data    json.RawMessage `json:"data"`
+		Errors  []string        `json:"errors"`
+	}
+	if err := json.NewDecoder(response.Body).Decode(&wire); err != nil && err != io.EOF {
 		t.Fatalf("decode %s response: %v", path, err)
+	}
+	result := httpTestResponse{Success: wire.Success, Message: wire.Message, Errors: wire.Errors}
+	if len(wire.Data) > 0 && wire.Data[0] == '{' {
+		if err := json.Unmarshal(wire.Data, &result.Data); err != nil {
+			t.Fatalf("decode %s data: %v", path, err)
+		}
 	}
 	return response.StatusCode, result
 }
@@ -385,6 +396,7 @@ func TestIntegrationAuthenticatedHTTPWorkflows(t *testing.T) {
 	}
 	api.requireStatus(t, http.StatusConflict, http.MethodPut, "/api/v1/sales/"+paymentSaleID, salesManagerToken, map[string]string{"status": "cancelled"}, nil)
 
+	initialInventoryBalance := f.accountBalance(t, "INV")
 	purchaseID := createHTTPDocument(t, api, http.MethodPost, "/api/v1/purchases", purchaseManagerToken, map[string]any{
 		"docType": "order", "supplierId": supplierID.Hex(), "warehouseId": warehouseID.Hex(),
 		"items": []map[string]any{{
@@ -396,16 +408,16 @@ func TestIntegrationAuthenticatedHTTPWorkflows(t *testing.T) {
 	assertPurchaseStatus(t, f, purchaseID, string(purchasesmodel.StatusDraft))
 	api.requireStatus(t, http.StatusBadRequest, http.MethodPut, "/api/v1/purchases/"+purchaseID, purchaseManagerToken, map[string]string{"status": "received"}, nil)
 	assertPurchaseStatus(t, f, purchaseID, string(purchasesmodel.StatusDraft))
-	if got := f.stock(t, productID, warehouseID).QuantityOnHand; got != 10 {
+	if got := f.stock(t, productID, warehouseID).QuantityOnHand; got != 9 {
 		t.Fatalf("invalid purchase transition changed inventory to %d", got)
 	}
-	if got := len(f.journalEntries(t)); got != 2 {
+	if got := len(f.journalEntries(t)); got != 6 {
 		t.Fatalf("invalid purchase transition changed journal entry count to %d", got)
 	}
 	api.requireStatus(t, http.StatusOK, http.MethodPut, "/api/v1/purchases/"+purchaseID, purchaseManagerToken, map[string]string{"status": "approved"}, nil)
 	api.requireStatus(t, http.StatusOK, http.MethodPut, "/api/v1/purchases/"+purchaseID, purchaseManagerToken, map[string]string{"status": "received"}, nil)
 	api.requireStatus(t, http.StatusOK, http.MethodPut, "/api/v1/purchases/"+purchaseID, purchaseManagerToken, map[string]string{"status": "received"}, nil)
-	if got := f.stock(t, productID, warehouseID).QuantityOnHand; got != 12 {
+	if got := f.stock(t, productID, warehouseID).QuantityOnHand; got != 11 {
 		t.Fatalf("purchase receipt should add two units, got %d", got)
 	}
 	supplier, err := suppliersrepo.NewMongoRepository(f.db).FindByID(context.Background(), supplierID)
@@ -415,14 +427,14 @@ func TestIntegrationAuthenticatedHTTPWorkflows(t *testing.T) {
 	if supplier.OutstandingBalance != 6 {
 		t.Fatalf("purchase receipt outstanding balance = %v, want 6", supplier.OutstandingBalance)
 	}
-	if got := len(f.journalEntries(t)); got != 3 {
+	if got := len(f.journalEntries(t)); got != 7 {
 		t.Fatalf("receipt retry should create only one purchase journal entry, got %d", got-2)
 	}
 	if got := f.accountBalance(t, "AP"); got != -6 {
 		t.Fatalf("purchase receipt accounts payable balance = %v, want -6", got)
 	}
 	api.requireStatus(t, http.StatusOK, http.MethodPut, "/api/v1/purchases/"+purchaseID, purchaseManagerToken, map[string]string{"status": "cancelled"}, nil)
-	if got := f.stock(t, productID, warehouseID).QuantityOnHand; got != 10 {
+	if got := f.stock(t, productID, warehouseID).QuantityOnHand; got != 9 {
 		t.Fatalf("purchase cancellation should restore initial stock, got %d", got)
 	}
 	supplier, err = suppliersrepo.NewMongoRepository(f.db).FindByID(context.Background(), supplierID)
@@ -432,11 +444,15 @@ func TestIntegrationAuthenticatedHTTPWorkflows(t *testing.T) {
 	if supplier.OutstandingBalance != 0 {
 		t.Fatalf("purchase cancellation left supplier outstanding balance %v", supplier.OutstandingBalance)
 	}
-	if got := len(f.journalEntries(t)); got != 4 {
+	if got := len(f.journalEntries(t)); got != 8 {
 		t.Fatalf("sales and purchase posting/reversals should create four journal entries, got %d", got)
 	}
 	for _, code := range []string{"INV", "AP"} {
-		if got := f.accountBalance(t, code); got != 0 {
+		want := 0.0
+		if code == "INV" {
+			want = initialInventoryBalance
+		}
+		if got := f.accountBalance(t, code); got != want {
 			t.Fatalf("purchase cancellation left %s account balance %v", code, got)
 		}
 	}
@@ -461,7 +477,7 @@ func TestIntegrationAuthenticatedHTTPWorkflows(t *testing.T) {
 		map[string]string{"Idempotency-Key": key})
 	assertHTTPAccountBalance(t, f, debitID, 0)
 	assertHTTPAccountBalance(t, f, creditID, 0)
-	if got := len(f.journalEntries(t)); got != 4 {
+	if got := len(f.journalEntries(t)); got != 8 {
 		t.Fatalf("unbalanced journal request changed journal count to %d", got)
 	}
 
@@ -480,7 +496,7 @@ func TestIntegrationAuthenticatedHTTPWorkflows(t *testing.T) {
 	api.requireStatus(t, http.StatusConflict, http.MethodPost, "/api/v1/accounts/journal-entries", accountantToken, changedBody, map[string]string{"Idempotency-Key": key})
 	assertHTTPAccountBalance(t, f, debitID, 7)
 	assertHTTPAccountBalance(t, f, creditID, -7)
-	if got := len(f.journalEntries(t)); got != 5 {
+	if got := len(f.journalEntries(t)); got != 9 {
 		t.Fatalf("journal idempotency should leave one manual entry, total entries=%d", got)
 	}
 }

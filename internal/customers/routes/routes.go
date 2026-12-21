@@ -11,6 +11,7 @@ func Register(group *gin.RouterGroup, handler *handler.Handler) {
 	customers.GET("", authmiddleware.RequirePermission("Customers.View"), handler.List)
 	customers.POST("", authmiddleware.RequirePermission("Customers.Create"), handler.Create)
 	customers.GET("/:id", authmiddleware.RequirePermission("Customers.View"), handler.Get)
+	customers.GET("/:id/transactions", authmiddleware.RequirePermission("Customers.View"), handler.ListTransactions)
 	customers.PUT("/:id", authmiddleware.RequirePermission("Customers.Edit"), handler.Update)
 	customers.DELETE("/:id", authmiddleware.RequirePermission("Customers.Delete"), handler.Delete)
 	customers.POST("/:id/notes", authmiddleware.RequirePermission("Customers.Edit"), handler.AddNote)

@@ -67,6 +67,19 @@ func (h *Handler) Get(c *gin.Context) {
 	response.OK(c, "customer retrieved", customer)
 }
 
+func (h *Handler) ListTransactions(c *gin.Context) {
+	id, ok := parseID(c)
+	if !ok {
+		return
+	}
+	transactions, err := h.service.ListTransactions(c.Request.Context(), id)
+	if err != nil {
+		respondError(c, err)
+		return
+	}
+	response.OK(c, "customer transactions retrieved", transactions)
+}
+
 func (h *Handler) Update(c *gin.Context) {
 	id, ok := parseID(c)
 	if !ok {

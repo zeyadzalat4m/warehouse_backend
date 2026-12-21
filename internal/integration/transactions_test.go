@@ -1158,3 +1158,106 @@ func TestIntegrationSupplierPaymentReducesBalanceAndPreventsPurchaseCancellation
 		t.Fatalf("rejected cancellation changed purchase status to %q", updatedDocument.Status)
 	}
 }
+
+func TestIntegrationCustomerPaymentIsIdempotentAndCreditAppliesToFutureSales(t *testing.T) {
+	f := newFixture(t)
+	customer := &customersmodel.Customer{
+		Code: "C-" + primitive.NewObjectID().Hex(), Name: "Direct Payment Customer",
+		Currency: "USD", Status: "active", CurrentBalance: 20,
+	}
+	if err := f.customerRepo.Create(context.Background(), customer); err != nil {
+		t.Fatalf("create customer: %v", err)
+	}
+
+	paymentService := accountssvc.New(f.accountsRepo, nil, f.client, f.salesRepo, f.purchaseRepo, f.customerRepo)
+	actorID := primitive.NewObjectID()
+	request := accountsdto.CustomerPaymentRequest{
+		Type: "bank", Amount: 35, Date: "2026-01-02", Notes: "Customer credit",
+	}
+	payment, err := paymentService.CreateCustomerPayment(
+		context.Background(), customer.ID, request, "customer-payment-once",
+		accountssvc.AuditContext{ActorID: actorID, ActorEmail: "recorder@example.test"},
+	)
+	if err != nil {
+		t.Fatalf("record customer payment: %v", err)
+	}
+	if payment.AppliedAmount != 35 || payment.UnappliedAmount != 0 {
+		t.Fatalf("customer payment applied/unapplied amounts = %v/%v, want 35/0", payment.AppliedAmount, payment.UnappliedAmount)
+	}
+
+	retried, err := paymentService.CreateCustomerPayment(
+		context.Background(), customer.ID, request, "customer-payment-once",
+		accountssvc.AuditContext{ActorID: actorID, ActorEmail: "recorder@example.test"},
+	)
+	if err != nil {
+		t.Fatalf("retry customer payment: %v", err)
+	}
+	if retried.ID != payment.ID {
+		t.Fatalf("retry returned payment %s, want original %s", retried.ID.Hex(), payment.ID.Hex())
+	}
+	changedRequest := request
+	changedRequest.Amount = 36
+	if _, err := paymentService.CreateCustomerPayment(
+		context.Background(), customer.ID, changedRequest, "customer-payment-once",
+		accountssvc.AuditContext{ActorID: actorID},
+	); !errors.Is(err, apperrors.ErrConflict) {
+		t.Fatalf("reusing payment key with a different amount should conflict, got %v", err)
+	}
+
+	updatedCustomer, err := f.customerRepo.FindByID(context.Background(), customer.ID)
+	if err != nil {
+		t.Fatalf("read customer after payment: %v", err)
+	}
+	if updatedCustomer.CurrentBalance != 0 || updatedCustomer.CreditBalance != 15 {
+		t.Fatalf("payment balances = debt %v, credit %v; want 0 and 15", updatedCustomer.CurrentBalance, updatedCustomer.CreditBalance)
+	}
+	statement, err := f.customerRepo.ListTransactions(context.Background(), customer.ID)
+	if err != nil {
+		t.Fatalf("read customer statement: %v", err)
+	}
+	if len(statement) != 1 || statement[0].RecordedBy != actorID || statement[0].RecordedByEmail != "recorder@example.test" {
+		t.Fatalf("customer statement did not retain the single receipt and recorder: %+v", statement)
+	}
+
+	productID, warehouseID, _ := f.createStock(t, 10, 2)
+	doc := &salesmodel.SalesDocument{
+		DocType: string(salesmodel.DocumentTypeInvoice), DocumentNumber: "INV-" + primitive.NewObjectID().Hex(),
+		CustomerID: customer.ID, WarehouseID: warehouseID, IssueDate: time.Now().UTC(),
+		Currency: "USD", Status: string(salesmodel.StatusDraft), PaymentStatus: string(salesmodel.PaymentPending),
+		Items: []salesmodel.SalesItem{{
+			ID: primitive.NewObjectID(), ProductID: productID, WarehouseID: warehouseID,
+			Quantity: 1, UnitPrice: 10, LineTotal: 10,
+		}},
+		Subtotal: 10, TotalAmount: 10,
+	}
+	if err := f.salesRepo.Create(context.Background(), doc); err != nil {
+		t.Fatalf("create future sales invoice: %v", err)
+	}
+	salesService := newSalesService(f)
+	approvalService, approvalRequest, decidedBy := requestSalesApproval(t, f, doc.ID)
+	if err := decideSalesApproval(t, approvalService, approvalRequest, decidedBy, salesService, doc.ID); err != nil {
+		t.Fatalf("approve invoice using customer credit: %v", err)
+	}
+
+	updatedCustomer, err = f.customerRepo.FindByID(context.Background(), customer.ID)
+	if err != nil {
+		t.Fatalf("read customer after applying credit: %v", err)
+	}
+	if updatedCustomer.CurrentBalance != 0 || updatedCustomer.CreditBalance != 5 {
+		t.Fatalf("balances after applying credit = debt %v, credit %v; want 0 and 5", updatedCustomer.CurrentBalance, updatedCustomer.CreditBalance)
+	}
+	postedInvoice, err := f.salesRepo.FindByID(context.Background(), doc.ID)
+	if err != nil {
+		t.Fatalf("read approved invoice: %v", err)
+	}
+	if postedInvoice.CustomerCreditApplied != 10 || postedInvoice.PaymentStatus != string(salesmodel.PaymentPaid) {
+		t.Fatalf("invoice credit/payment status = %v/%q, want 10/paid", postedInvoice.CustomerCreditApplied, postedInvoice.PaymentStatus)
+	}
+	if got := f.accountBalance(t, "UNAPPLIED_AR"); got != -5 {
+		t.Fatalf("remaining customer credit account balance = %v, want -5", got)
+	}
+	// The fixture seeds a customer debt of 20 without an opening ledger entry.
+	if got := f.accountBalance(t, "AR"); got != -20 {
+		t.Fatalf("accounts receivable after applying credit = %v, want -20", got)
+	}
+}

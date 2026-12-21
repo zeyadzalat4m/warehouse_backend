@@ -25,6 +25,7 @@ import (
 
 type AuditContext struct {
 	ActorID       primitive.ObjectID
+	ActorEmail    string
 	IP, UserAgent string
 }
 type Service struct {

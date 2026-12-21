@@ -116,6 +116,9 @@ func (s *Service) Update(ctx context.Context, id primitive.ObjectID, req dto.Upd
 	if req.CreditLimit != nil {
 		patch["creditLimit"] = *req.CreditLimit
 	}
+	if req.OpeningBalance != nil {
+		patch["openingBalance"] = *req.OpeningBalance
+	}
 	if req.Currency != "" {
 		patch["currency"] = strings.ToUpper(strings.TrimSpace(req.Currency))
 	}

@@ -32,6 +32,7 @@ type Payment struct {
 	Reference       string              `bson:"reference" json:"reference"`
 	CustomerID      *primitive.ObjectID `bson:"customerId,omitempty" json:"customerId,omitempty"`
 	SupplierID      *primitive.ObjectID `bson:"supplierId,omitempty" json:"supplierId,omitempty"`
+	CreatedBy       primitive.ObjectID  `bson:"createdBy,omitempty" json:"createdBy,omitempty"`
 	Amount          float64             `bson:"amount" json:"amount"`
 	AppliedAmount   float64             `bson:"appliedAmount" json:"appliedAmount"`
 	UnappliedAmount float64             `bson:"unappliedAmount" json:"unappliedAmount"`

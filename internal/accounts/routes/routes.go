@@ -10,6 +10,7 @@ func Register(group *gin.RouterGroup, h *handler.Handler) {
 	group.POST("/payments", authmiddleware.RequirePermission("Payments.Create"), h.CreatePayment)
 	group.POST("/payments/allocations", authmiddleware.RequirePermission("Payments.Create"), h.AllocatePayment)
 	group.GET("/payments/allocations/:documentType/:documentId", authmiddleware.RequirePermission("Payments.View"), h.ListPaymentAllocationsForDocument)
+	group.POST("/customers/:id/payments", authmiddleware.RequirePermission("Payments.Create"), h.CreateCustomerPayment)
 	accounts := group.Group("/accounts")
 	accounts.GET("", authmiddleware.RequirePermission("Accounts.View"), h.ListAccounts)
 	accounts.POST("", authmiddleware.RequirePermission("Accounts.Create"), h.CreateAccount)

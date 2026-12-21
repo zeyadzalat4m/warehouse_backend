@@ -51,6 +51,25 @@ func TestCreateMapsDuplicateCodeToConflict(t *testing.T) {
 	}
 }
 
+func TestUpdateChangesOpeningBalanceIncludingZero(t *testing.T) {
+	id := primitive.NewObjectID()
+	repo := &fakeSupplierRepository{suppliers: map[primitive.ObjectID]model.Supplier{
+		id: {ID: id, Code: "S-001", Name: "Steel Source", OpeningBalance: 800},
+	}}
+	service := New(repo, nil)
+	openingBalance := 0.0
+
+	if err := service.Update(context.Background(), id, dto.UpdateSupplierRequest{
+		OpeningBalance: &openingBalance,
+	}, AuditContext{}); err != nil {
+		t.Fatalf("Update returned error: %v", err)
+	}
+
+	if got := repo.suppliers[id].OpeningBalance; got != 0 {
+		t.Fatalf("expected opening balance to be updated to zero, got %v", got)
+	}
+}
+
 func TestAddNoteSetsActorMetadata(t *testing.T) {
 	id := primitive.NewObjectID()
 	actorID := primitive.NewObjectID()
@@ -115,6 +134,9 @@ func (r *fakeSupplierRepository) Update(_ context.Context, id primitive.ObjectID
 	}
 	if status, ok := patch["status"].(string); ok {
 		supplier.Status = status
+	}
+	if openingBalance, ok := patch["openingBalance"].(float64); ok {
+		supplier.OpeningBalance = openingBalance
 	}
 	r.suppliers[id] = supplier
 	return nil

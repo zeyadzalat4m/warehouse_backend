@@ -24,11 +24,15 @@ type Repository interface {
 }
 
 type MongoRepository struct {
-	collection *mongo.Collection
+	collection   *mongo.Collection
+	transactions *mongo.Collection
 }
 
 func NewMongoRepository(db *mongo.Database) *MongoRepository {
-	return &MongoRepository{collection: db.Collection("customers")}
+	return &MongoRepository{
+		collection:   db.Collection("customers"),
+		transactions: db.Collection("customer_transactions"),
+	}
 }
 
 func (r *MongoRepository) EnsureIndexes(ctx context.Context) error {
@@ -38,6 +42,13 @@ func (r *MongoRepository) EnsureIndexes(ctx context.Context) error {
 		{Keys: bson.D{{Key: "category", Value: 1}}},
 		{Keys: bson.D{{Key: "status", Value: 1}}},
 		{Keys: bson.D{{Key: "createdAt", Value: -1}}},
+	})
+	if err != nil {
+		return err
+	}
+	_, err = r.transactions.Indexes().CreateMany(ctx, []mongo.IndexModel{
+		{Keys: bson.D{{Key: "customerId", Value: 1}, {Key: "date", Value: -1}}, Options: options.Index().SetName("customer_transactions_statement")},
+		{Keys: bson.D{{Key: "idempotencyKey", Value: 1}}, Options: options.Index().SetName("customer_transactions_idempotency_unique").SetUnique(true).SetPartialFilterExpression(bson.M{"idempotencyKey": bson.M{"$exists": true}})},
 	})
 	return err
 }
@@ -121,6 +132,44 @@ func (r *MongoRepository) AdjustBalance(ctx context.Context, id primitive.Object
 		return apperrors.ErrNotFound
 	}
 	return nil
+}
+
+func (r *MongoRepository) UpdateBalances(ctx context.Context, id primitive.ObjectID, expectedBalance, expectedCredit, balance, credit float64) error {
+	creditFilter := any(expectedCredit)
+	if expectedCredit == 0 {
+		creditFilter = bson.M{"$in": []any{0, nil}}
+	}
+	result, err := r.collection.UpdateOne(ctx, bson.M{
+		"_id": id, "deletedAt": bson.M{"$exists": false},
+		"currentBalance": expectedBalance, "creditBalance": creditFilter,
+	}, bson.M{"$set": bson.M{
+		"currentBalance": balance, "creditBalance": credit, "updatedAt": time.Now().UTC(),
+	}})
+	if err != nil {
+		return err
+	}
+	if result.MatchedCount == 0 {
+		return apperrors.ErrConflict
+	}
+	return nil
+}
+
+func (r *MongoRepository) CreateTransaction(ctx context.Context, transaction *model.Transaction) error {
+	_, err := r.transactions.InsertOne(ctx, transaction)
+	return err
+}
+
+func (r *MongoRepository) ListTransactions(ctx context.Context, customerID primitive.ObjectID) ([]model.Transaction, error) {
+	cursor, err := r.transactions.Find(ctx, bson.M{"customerId": customerID}, options.Find().SetSort(bson.D{{Key: "date", Value: -1}, {Key: "_id", Value: -1}}))
+	if err != nil {
+		return nil, err
+	}
+	defer cursor.Close(ctx)
+	transactions := make([]model.Transaction, 0)
+	if err := cursor.All(ctx, &transactions); err != nil {
+		return nil, err
+	}
+	return transactions, nil
 }
 
 func (r *MongoRepository) SoftDelete(ctx context.Context, id primitive.ObjectID) error {

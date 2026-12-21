@@ -41,6 +41,24 @@ type Attachment struct {
 	UploadedAt  time.Time          `bson:"uploadedAt" json:"uploadedAt"`
 }
 
+type Transaction struct {
+	ID              primitive.ObjectID  `bson:"_id,omitempty" json:"id"`
+	CustomerID      primitive.ObjectID  `bson:"customerId" json:"customerId"`
+	PaymentID       *primitive.ObjectID `bson:"paymentId,omitempty" json:"paymentId,omitempty"`
+	IdempotencyKey  string              `bson:"idempotencyKey,omitempty" json:"-"`
+	Type            string              `bson:"type" json:"type"`
+	Amount          float64             `bson:"amount" json:"amount"`
+	Method          string              `bson:"method,omitempty" json:"method,omitempty"`
+	Date            time.Time           `bson:"date" json:"date"`
+	Reference       string              `bson:"reference,omitempty" json:"reference,omitempty"`
+	Notes           string              `bson:"notes,omitempty" json:"notes,omitempty"`
+	RecordedBy      primitive.ObjectID  `bson:"recordedBy" json:"recordedBy"`
+	RecordedByEmail string              `bson:"recordedByEmail,omitempty" json:"recordedByEmail,omitempty"`
+	BalanceAfter    float64             `bson:"balanceAfter" json:"balanceAfter"`
+	CreditAfter     float64             `bson:"creditAfter" json:"creditAfter"`
+	CreatedAt       time.Time           `bson:"createdAt" json:"createdAt"`
+}
+
 type Customer struct {
 	ID              primitive.ObjectID `bson:"_id,omitempty" json:"id"`
 	Code            string             `bson:"code" json:"code"`

@@ -106,6 +106,28 @@ func (h *Handler) CreatePayment(c *gin.Context) {
 	}
 	response.Created(c, "payment created", payment)
 }
+
+func (h *Handler) CreateCustomerPayment(c *gin.Context) {
+	customerID, err := primitive.ObjectIDFromHex(c.Param("id"))
+	if err != nil {
+		response.Error(c, http.StatusBadRequest, "invalid customer id")
+		return
+	}
+	var req dto.CustomerPaymentRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		response.Error(c, http.StatusBadRequest, "validation failed", validator.Friendly(err)...)
+		return
+	}
+	payment, err := h.service.CreateCustomerPayment(
+		c.Request.Context(), customerID, req, c.GetHeader("Idempotency-Key"), auditContext(c),
+	)
+	if err != nil {
+		respondError(c, err)
+		return
+	}
+	response.Created(c, "customer payment recorded", payment)
+}
+
 func (h *Handler) AllocatePayment(c *gin.Context) {
 	var req dto.AllocatePaymentRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
@@ -159,7 +181,9 @@ func parseID(c *gin.Context) (primitive.ObjectID, bool) {
 	return id, true
 }
 func auditContext(c *gin.Context) service.AuditContext {
-	return service.AuditContext{ActorID: httpx.UserID(c), IP: httpx.ClientIP(c), UserAgent: c.Request.UserAgent()}
+	email, _ := c.Get(httpx.EmailKey)
+	actorEmail, _ := email.(string)
+	return service.AuditContext{ActorID: httpx.UserID(c), ActorEmail: actorEmail, IP: httpx.ClientIP(c), UserAgent: c.Request.UserAgent()}
 }
 func respondError(c *gin.Context, err error) {
 	switch {

@@ -380,6 +380,8 @@ func (s *Service) approveDocument(ctx context.Context, doc *salesmodel.SalesDocu
 		if err := s.updateCustomerBalance(ctx, doc, true); err != nil {
 			return err
 		}
+		patch["customerCreditApplied"] = 0
+		patch["customerCreditCreated"] = doc.CustomerCreditCreated
 		if err := s.createAccountingEntry(ctx, doc); err != nil {
 			return err
 		}
@@ -399,6 +401,13 @@ func (s *Service) approveDocument(ctx context.Context, doc *salesmodel.SalesDocu
 	}
 	if err := s.updateCustomerBalance(ctx, doc, false); err != nil {
 		return err
+	}
+	patch["customerCreditApplied"] = doc.CustomerCreditApplied
+	switch {
+	case doc.TotalAmount-doc.CustomerCreditApplied <= 1e-8:
+		patch["paymentStatus"] = string(salesmodel.PaymentPaid)
+	case doc.CustomerCreditApplied > 1e-8:
+		patch["paymentStatus"] = string(salesmodel.PaymentPartial)
 	}
 	if err := s.createAccountingEntry(ctx, doc); err != nil {
 		return err
@@ -423,7 +432,9 @@ func (s *Service) validateCustomer(ctx context.Context, doc *salesmodel.SalesDoc
 	if doc.DocType == string(salesmodel.DocumentTypeReturn) {
 		return nil
 	}
-	if customer.CreditLimit > 0 && customer.CurrentBalance+doc.TotalAmount > customer.CreditLimit {
+	availableCredit := math.Max(customer.CreditBalance, 0) + math.Max(-customer.CurrentBalance, 0)
+	creditApplied := math.Min(availableCredit, doc.TotalAmount)
+	if customer.CreditLimit > 0 && math.Max(customer.CurrentBalance, 0)+doc.TotalAmount-creditApplied > customer.CreditLimit {
 		return invalidRequest("customer credit limit exceeded")
 	}
 	return nil
@@ -686,20 +697,50 @@ func (s *Service) updateCustomerBalance(ctx context.Context, doc *salesmodel.Sal
 	if s.customerRepo == nil {
 		return nil
 	}
-	delta := doc.TotalAmount
-	if reverse {
-		delta = -delta
-	}
 	adjuster, ok := s.customerRepo.(interface {
-		AdjustBalance(context.Context, primitive.ObjectID, float64) error
+		UpdateBalances(context.Context, primitive.ObjectID, float64, float64, float64, float64) error
 	})
 	if !ok {
-		return fmt.Errorf("customer repository does not support atomic balance adjustments")
+		return fmt.Errorf("customer repository does not support atomic balance and credit adjustments")
 	}
-	if err := adjuster.AdjustBalance(ctx, doc.CustomerID, delta); err != nil {
+	customer, err := s.customerRepo.FindByID(ctx, doc.CustomerID)
+	if err != nil {
 		return err
 	}
-	return nil
+	currentDebt := math.Max(customer.CurrentBalance, 0)
+	availableCredit := math.Max(customer.CreditBalance, 0) + math.Max(-customer.CurrentBalance, 0)
+	if doc.DocType == string(salesmodel.DocumentTypeReturn) {
+		if reverse {
+			debtReduction := math.Min(currentDebt, doc.TotalAmount)
+			doc.CustomerCreditCreated = doc.TotalAmount - debtReduction
+			return adjuster.UpdateBalances(
+				ctx, doc.CustomerID, customer.CurrentBalance, customer.CreditBalance,
+				currentDebt-debtReduction, availableCredit+doc.CustomerCreditCreated,
+			)
+		}
+		if availableCredit+1e-8 < doc.CustomerCreditCreated {
+			return errors.ErrConflict
+		}
+		return adjuster.UpdateBalances(
+			ctx, doc.CustomerID, customer.CurrentBalance, customer.CreditBalance,
+			currentDebt+doc.TotalAmount-doc.CustomerCreditCreated, availableCredit-doc.CustomerCreditCreated,
+		)
+	}
+	if reverse {
+		netCharge := doc.TotalAmount - doc.CustomerCreditApplied
+		debtReduction := math.Min(currentDebt, netCharge)
+		return adjuster.UpdateBalances(
+			ctx, doc.CustomerID, customer.CurrentBalance, customer.CreditBalance,
+			currentDebt-debtReduction,
+			availableCredit+doc.CustomerCreditApplied+netCharge-debtReduction,
+		)
+	}
+	creditApplied := math.Min(availableCredit, doc.TotalAmount)
+	doc.CustomerCreditApplied = creditApplied
+	return adjuster.UpdateBalances(
+		ctx, doc.CustomerID, customer.CurrentBalance, customer.CreditBalance,
+		currentDebt+doc.TotalAmount-creditApplied, availableCredit-creditApplied,
+	)
 }
 
 func (s *Service) nextDocumentNumber(ctx context.Context, docType string) (string, error) {
@@ -778,6 +819,28 @@ func (s *Service) createAccountingEntry(ctx context.Context, doc *salesmodel.Sal
 			return err
 		}
 	}
+	if doc.CustomerCreditApplied > 0 {
+		creditAccount, err := s.ensureAccount(ctx, "UNAPPLIED_AR", "Unapplied Customer Receipts", "liability")
+		if err != nil {
+			return err
+		}
+		creditEntry := &accountsmodel.JournalEntry{
+			EntryDate: time.Now().UTC(), Reference: doc.DocumentNumber, SourceDocumentID: &doc.ID,
+			EntryType: "customer_credit_application", Notes: "Apply customer credit to sales document",
+			Status: "posted", Lines: []accountsmodel.JournalEntryLine{
+				{AccountID: creditAccount, Debit: doc.CustomerCreditApplied, Narration: "Apply customer credit"},
+				{AccountID: arAccount, Credit: doc.CustomerCreditApplied, Narration: "Reduce invoice receivable"},
+			},
+		}
+		if err := s.accountsRepo.CreateJournalEntry(ctx, creditEntry); err != nil {
+			return err
+		}
+		for _, line := range creditEntry.Lines {
+			if err := s.accountsRepo.AdjustAccountBalance(ctx, line.AccountID, line.Debit-line.Credit); err != nil {
+				return err
+			}
+		}
+	}
 	return nil
 }
 
@@ -808,7 +871,14 @@ func (s *Service) createReturnAccountingEntry(ctx context.Context, doc *salesmod
 			costTotal += float64(item.Quantity) * stock.AverageCost
 		}
 	}
-	entry := &accountsmodel.JournalEntry{EntryDate: time.Now().UTC(), Reference: doc.DocumentNumber, SourceDocumentID: &doc.ID, EntryType: "sales_return_posting", Notes: "Sales return posting", Status: "posted", Lines: []accountsmodel.JournalEntryLine{{AccountID: arAccount, Credit: doc.TotalAmount, Narration: "Reduce receivable for return"}, {AccountID: revenueAccount, Debit: doc.TotalAmount, Narration: "Reverse sales revenue"}}}
+	entry := &accountsmodel.JournalEntry{EntryDate: time.Now().UTC(), Reference: doc.DocumentNumber, SourceDocumentID: &doc.ID, EntryType: "sales_return_posting", Notes: "Sales return posting", Status: "posted", Lines: []accountsmodel.JournalEntryLine{{AccountID: arAccount, Credit: doc.TotalAmount - doc.CustomerCreditCreated, Narration: "Reduce receivable for return"}, {AccountID: revenueAccount, Debit: doc.TotalAmount, Narration: "Reverse sales revenue"}}}
+	if doc.CustomerCreditCreated > 0 {
+		creditAccount, err := s.ensureAccount(ctx, "UNAPPLIED_AR", "Unapplied Customer Receipts", "liability")
+		if err != nil {
+			return err
+		}
+		entry.Lines = append(entry.Lines, accountsmodel.JournalEntryLine{AccountID: creditAccount, Credit: doc.CustomerCreditCreated, Narration: "Create customer credit from return"})
+	}
 	if costTotal > 0 {
 		entry.Lines = append(entry.Lines, accountsmodel.JournalEntryLine{AccountID: cogsAccount, Credit: costTotal, Narration: "Reverse cost of goods sold"}, accountsmodel.JournalEntryLine{AccountID: inventoryAccount, Debit: costTotal, Narration: "Restore inventory"})
 	}
@@ -853,7 +923,14 @@ func (s *Service) createReturnReversalAccountingEntry(ctx context.Context, doc *
 			costTotal += float64(item.Quantity) * stock.AverageCost
 		}
 	}
-	entry := &accountsmodel.JournalEntry{EntryDate: time.Now().UTC(), Reference: doc.DocumentNumber, SourceDocumentID: &doc.ID, EntryType: "sales_return_reversal", Notes: "Sales return reversal", Status: "posted", Lines: []accountsmodel.JournalEntryLine{{AccountID: arAccount, Debit: doc.TotalAmount, Narration: "Restore receivable"}, {AccountID: revenueAccount, Credit: doc.TotalAmount, Narration: "Restore sales revenue"}}}
+	entry := &accountsmodel.JournalEntry{EntryDate: time.Now().UTC(), Reference: doc.DocumentNumber, SourceDocumentID: &doc.ID, EntryType: "sales_return_reversal", Notes: "Sales return reversal", Status: "posted", Lines: []accountsmodel.JournalEntryLine{{AccountID: arAccount, Debit: doc.TotalAmount - doc.CustomerCreditCreated, Narration: "Restore receivable"}, {AccountID: revenueAccount, Credit: doc.TotalAmount, Narration: "Restore sales revenue"}}}
+	if doc.CustomerCreditCreated > 0 {
+		creditAccount, err := s.ensureAccount(ctx, "UNAPPLIED_AR", "Unapplied Customer Receipts", "liability")
+		if err != nil {
+			return err
+		}
+		entry.Lines = append(entry.Lines, accountsmodel.JournalEntryLine{AccountID: creditAccount, Debit: doc.CustomerCreditCreated, Narration: "Reverse customer credit from return"})
+	}
 	if costTotal > 0 {
 		entry.Lines = append(entry.Lines, accountsmodel.JournalEntryLine{AccountID: cogsAccount, Debit: costTotal, Narration: "Reverse original return expense"}, accountsmodel.JournalEntryLine{AccountID: inventoryAccount, Credit: costTotal, Narration: "Remove returned inventory from stock"})
 	}
@@ -889,6 +966,16 @@ func (s *Service) createReversalAccountingEntry(ctx context.Context, doc *salesm
 		return err
 	}
 	entry := &accountsmodel.JournalEntry{EntryDate: time.Now().UTC(), Reference: doc.DocumentNumber, SourceDocumentID: &doc.ID, EntryType: "sales_reversal", Notes: "Sales approval reversal", Status: "posted", Lines: []accountsmodel.JournalEntryLine{{AccountID: arAccount, Credit: doc.TotalAmount, Narration: "Reverse receivable"}, {AccountID: revenueAccount, Debit: doc.TotalAmount, Narration: "Reverse revenue"}}}
+	if doc.CustomerCreditApplied > 0 {
+		creditAccount, err := s.ensureAccount(ctx, "UNAPPLIED_AR", "Unapplied Customer Receipts", "liability")
+		if err != nil {
+			return err
+		}
+		entry.Lines = append(entry.Lines,
+			accountsmodel.JournalEntryLine{AccountID: arAccount, Debit: doc.CustomerCreditApplied, Narration: "Restore invoice receivable"},
+			accountsmodel.JournalEntryLine{AccountID: creditAccount, Credit: doc.CustomerCreditApplied, Narration: "Restore customer credit"},
+		)
+	}
 	costTotal, err := s.postedCostTotal(ctx, doc)
 	if err != nil {
 		return err

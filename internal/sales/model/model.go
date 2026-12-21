@@ -61,6 +61,8 @@ type SalesDocument struct {
 	Status                   string             `bson:"status" json:"status"`
 	PaymentStatus            string             `bson:"paymentStatus" json:"paymentStatus"`
 	PaymentAllocationVersion int64              `bson:"paymentAllocationVersion" json:"-"`
+	CustomerCreditApplied    float64            `bson:"customerCreditApplied,omitempty" json:"customerCreditApplied,omitempty"`
+	CustomerCreditCreated    float64            `bson:"customerCreditCreated,omitempty" json:"customerCreditCreated,omitempty"`
 	DiscountRate             float64            `bson:"discountRate" json:"discountRate"`
 	TaxRate                  float64            `bson:"taxRate" json:"taxRate"`
 	Notes                    string             `bson:"notes,omitempty" json:"notes,omitempty"`

@@ -12,6 +12,7 @@ import (
 
 	"github.com/manufacturing-erp/backend/internal/accounts/dto"
 	"github.com/manufacturing-erp/backend/internal/accounts/model"
+	customersmodel "github.com/manufacturing-erp/backend/internal/customers/model"
 	purchasesmodel "github.com/manufacturing-erp/backend/internal/purchases/model"
 	salesmodel "github.com/manufacturing-erp/backend/internal/sales/model"
 	apperrors "github.com/manufacturing-erp/backend/pkg/errors"
@@ -100,6 +101,134 @@ func (s *Service) CreatePayment(ctx context.Context, req dto.CreatePaymentReques
 	return payment, nil
 }
 
+func (s *Service) CreateCustomerPayment(ctx context.Context, customerID primitive.ObjectID, req dto.CustomerPaymentRequest, idempotencyKey string, auditCtx AuditContext) (*model.Payment, error) {
+	idempotencyKey = strings.TrimSpace(idempotencyKey)
+	req.Type = strings.ToLower(strings.TrimSpace(req.Type))
+	req.Notes = strings.TrimSpace(req.Notes)
+	if customerID.IsZero() || idempotencyKey == "" || len(idempotencyKey) > 200 ||
+		(req.Type != string(model.PaymentTypeCash) && req.Type != string(model.PaymentTypeBank)) ||
+		req.Amount <= 0 || math.IsNaN(req.Amount) || math.IsInf(req.Amount, 0) || auditCtx.ActorID.IsZero() {
+		return nil, apperrors.ErrInvalidRequest
+	}
+	paymentDate, err := time.Parse(time.DateOnly, strings.TrimSpace(req.Date))
+	if err != nil {
+		return nil, apperrors.ErrInvalidRequest
+	}
+	req.Date = paymentDate.Format(time.DateOnly)
+	if s.customerRepo == nil {
+		return nil, fmt.Errorf("customer repository is required to record a customer payment")
+	}
+	updater, canUpdate := s.customerRepo.(interface {
+		UpdateBalances(context.Context, primitive.ObjectID, float64, float64, float64, float64) error
+		CreateTransaction(context.Context, *customersmodel.Transaction) error
+	})
+	if !canUpdate {
+		return nil, fmt.Errorf("customer repository does not support transactional balance updates")
+	}
+	requestHash := customerPaymentRequestHash(customerID, req)
+	existing, err := s.repo.FindPaymentByIdempotencyKey(ctx, idempotencyKey)
+	if err == nil {
+		if existing.RequestHash != requestHash {
+			return nil, apperrors.ErrConflict
+		}
+		return existing, nil
+	}
+	if err != mongo.ErrNoDocuments {
+		return nil, err
+	}
+
+	date := paymentDate.UTC()
+	paymentID := primitive.NewObjectID()
+	now := time.Now().UTC()
+	payment := &model.Payment{
+		ID: paymentID, IdempotencyKey: idempotencyKey, RequestHash: requestHash,
+		Direction: model.PaymentDirectionIncoming, Type: model.PaymentType(req.Type),
+		Reference: "CUSTOMER-" + paymentID.Hex(), CustomerID: &customerID,
+		Amount: req.Amount, AppliedAmount: req.Amount, UnappliedAmount: 0,
+		Currency: "USD", Status: model.PaymentStatusPosted, Notes: req.Notes,
+		CreatedBy: auditCtx.ActorID, PostedAt: date, CreatedAt: now, UpdatedAt: now,
+	}
+
+	var balanceAfter, creditAfter, debtPaid float64
+	created := false
+	err = s.withTransaction(ctx, func(tx context.Context) error {
+		existing, findErr := s.repo.FindPaymentByIdempotencyKey(tx, idempotencyKey)
+		if findErr == nil {
+			if existing.RequestHash != requestHash {
+				return apperrors.ErrConflict
+			}
+			payment = existing
+			return nil
+		}
+		if findErr != mongo.ErrNoDocuments {
+			return findErr
+		}
+		customer, findErr := s.customerRepo.FindByID(tx, customerID)
+		if findErr == mongo.ErrNoDocuments {
+			return apperrors.ErrNotFound
+		}
+		if findErr != nil {
+			return findErr
+		}
+		if customer.Status != "active" {
+			return apperrors.ErrInvalidRequest
+		}
+
+		balanceAfter, creditAfter, debtPaid = calculateCustomerPaymentBalances(
+			customer.CurrentBalance, customer.CreditBalance, req.Amount,
+		)
+		if math.IsNaN(balanceAfter) || math.IsInf(balanceAfter, 0) ||
+			math.IsNaN(creditAfter) || math.IsInf(creditAfter, 0) {
+			return apperrors.ErrInvalidRequest
+		}
+		creditAdded := req.Amount - debtPaid
+		payment.Currency = strings.ToUpper(strings.TrimSpace(customer.Currency))
+		if payment.Currency == "" {
+			payment.Currency = "USD"
+		}
+		if err := s.repo.CreatePayment(tx, payment); err != nil {
+			return err
+		}
+		if err := updater.UpdateBalances(tx, customerID, customer.CurrentBalance, customer.CreditBalance, balanceAfter, creditAfter); err != nil {
+			return err
+		}
+		paymentIDCopy := payment.ID
+		transaction := &customersmodel.Transaction{
+			ID: primitive.NewObjectID(), CustomerID: customerID, PaymentID: &paymentIDCopy,
+			IdempotencyKey: idempotencyKey, Type: "payment", Amount: req.Amount,
+			Method: req.Type, Date: date, Reference: payment.Reference, Notes: req.Notes,
+			RecordedBy: auditCtx.ActorID, RecordedByEmail: auditCtx.ActorEmail,
+			BalanceAfter: balanceAfter, CreditAfter: creditAfter, CreatedAt: now,
+		}
+		if err := updater.CreateTransaction(tx, transaction); err != nil {
+			return err
+		}
+		if err := s.createCustomerPaymentJournalEntry(tx, payment, debtPaid, creditAdded); err != nil {
+			return err
+		}
+		created = true
+		return nil
+	})
+	if mongo.IsDuplicateKeyError(err) {
+		existing, lookupErr := s.repo.FindPaymentByIdempotencyKey(ctx, idempotencyKey)
+		if lookupErr == nil && existing.RequestHash == requestHash {
+			return existing, nil
+		}
+		if lookupErr == nil {
+			return nil, apperrors.ErrConflict
+		}
+	}
+	if err != nil {
+		return nil, err
+	}
+	if created {
+		s.record(ctx, auditCtx, "Payment.CustomerReceipt", payment.ID.Hex(), nil, bson.M{
+			"customerId": customerID.Hex(), "amount": payment.Amount, "balance": balanceAfter, "credit": creditAfter,
+		})
+	}
+	return payment, nil
+}
+
 func (s *Service) AllocatePayment(ctx context.Context, req dto.AllocatePaymentRequest, auditCtx AuditContext) (*model.PaymentAllocation, error) {
 	req.IdempotencyKey = strings.TrimSpace(req.IdempotencyKey)
 	req.DocumentType = strings.ToLower(strings.TrimSpace(req.DocumentType))
@@ -161,11 +290,11 @@ func (s *Service) AllocatePayment(ctx context.Context, req dto.AllocatePaymentRe
 			return err
 		}
 		if salesDoc != nil {
-			if err := s.updateSalesPaymentState(tx, salesDoc, existingAllocated+req.Amount, req.Amount); err != nil {
+			if err := s.updateSalesPaymentState(tx, salesDoc, existingAllocated, req.Amount); err != nil {
 				return err
 			}
 		} else if purchaseDoc != nil {
-			if err := s.updatePurchasePaymentStatus(tx, purchaseDoc, existingAllocated+req.Amount, req.Amount); err != nil {
+			if err := s.updatePurchasePaymentStatus(tx, purchaseDoc, existingAllocated, req.Amount); err != nil {
 				return err
 			}
 		}
@@ -233,7 +362,7 @@ func (s *Service) validateAllocationTarget(ctx context.Context, payment *model.P
 		if err != nil {
 			return nil, nil, err
 		}
-		if allocated+req.Amount > doc.TotalAmount+1e-8 {
+		if allocated+req.Amount+doc.CustomerCreditApplied > doc.TotalAmount+1e-8 {
 			return nil, nil, apperrors.ErrInvalidRequest
 		}
 		return doc, nil, nil
@@ -287,7 +416,7 @@ func (s *Service) updateSalesPaymentState(ctx context.Context, doc *salesmodel.S
 }
 
 func salesPaymentStatus(doc *salesmodel.SalesDocument, allocated float64) string {
-	remaining := math.Max(0, doc.TotalAmount-allocated)
+	remaining := math.Max(0, doc.TotalAmount-allocated-doc.CustomerCreditApplied)
 	if remaining <= 1e-8 {
 		return string(salesmodel.PaymentPaid)
 	}
@@ -321,6 +450,61 @@ func (s *Service) updatePurchasePaymentStatus(ctx context.Context, doc *purchase
 		return fmt.Errorf("supplier repository does not support atomic balance adjustments")
 	}
 	return adjuster.AdjustOutstandingBalance(ctx, doc.SupplierID, -amount)
+}
+
+func customerPaymentRequestHash(customerID primitive.ObjectID, req dto.CustomerPaymentRequest) string {
+	payload := strings.Join([]string{
+		customerID.Hex(), strings.ToLower(strings.TrimSpace(req.Type)),
+		strconv.FormatFloat(req.Amount, 'g', -1, 64), strings.TrimSpace(req.Date), strings.TrimSpace(req.Notes),
+	}, "\x00")
+	sum := sha256.Sum256([]byte(payload))
+	return hex.EncodeToString(sum[:])
+}
+
+func calculateCustomerPaymentBalances(currentBalance, currentCredit, amount float64) (balanceAfter, creditAfter, debtPaid float64) {
+	currentDebt := math.Max(currentBalance, 0)
+	availableCredit := math.Max(currentCredit, 0) + math.Max(-currentBalance, 0)
+	debtPaid = math.Min(currentDebt, amount)
+	return currentDebt - debtPaid, availableCredit + amount - debtPaid, debtPaid
+}
+
+func (s *Service) createCustomerPaymentJournalEntry(ctx context.Context, payment *model.Payment, debtPaid, creditAdded float64) error {
+	cashCode, cashName := "CASH", "Cash"
+	if payment.Type == model.PaymentTypeBank {
+		cashCode, cashName = "BANK", "Bank"
+	}
+	cashAccount, err := s.ensureAccount(ctx, cashCode, cashName, "asset")
+	if err != nil {
+		return err
+	}
+	entry := &model.JournalEntry{
+		EntryDate: payment.PostedAt, Reference: payment.Reference, SourceDocumentID: &payment.ID,
+		EntryType: "customer_payment", Notes: payment.Notes, Status: "posted",
+		Lines: []model.JournalEntryLine{{AccountID: cashAccount, Debit: payment.Amount, Narration: "Customer receipt"}},
+	}
+	if debtPaid > 0 {
+		arAccount, err := s.ensureAccount(ctx, "AR", "Accounts Receivable", "asset")
+		if err != nil {
+			return err
+		}
+		entry.Lines = append(entry.Lines, model.JournalEntryLine{AccountID: arAccount, Credit: debtPaid, Narration: "Settle customer balance"})
+	}
+	if creditAdded > 0 {
+		creditAccount, err := s.ensureAccount(ctx, "UNAPPLIED_AR", "Unapplied Customer Receipts", "liability")
+		if err != nil {
+			return err
+		}
+		entry.Lines = append(entry.Lines, model.JournalEntryLine{AccountID: creditAccount, Credit: creditAdded, Narration: "Customer credit"})
+	}
+	if err := s.repo.CreateJournalEntry(ctx, entry); err != nil {
+		return err
+	}
+	for _, line := range entry.Lines {
+		if err := s.repo.AdjustAccountBalance(ctx, line.AccountID, line.Debit-line.Credit); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func paymentRequestHash(req dto.CreatePaymentRequest) string {
